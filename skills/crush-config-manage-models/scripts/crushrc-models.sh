@@ -2,14 +2,14 @@
 
 set -euo pipefail
 
-# Usage: configured-models.sh <crushrc> [provider]
+# Usage: crushrc-models.sh <crushrc> [provider]
 # Statically reads model add declarations and prints JSON records containing
 # provider and id. Optional provider filter is exact and case-sensitive.
 # Exit codes: 0 success, 1 invalid arguments, missing file, or missing jq.
 
-die() { printf 'configured-models.sh: %s\n' "$*" >&2; exit 1; }
+die() { printf 'crushrc-models.sh: %s\n' "$*" >&2; exit 1; }
 
-[[ "$#" -ge 1 && "$#" -le 2 ]] || die "usage: configured-models.sh <crushrc> [provider]"
+[[ "$#" -ge 1 && "$#" -le 2 ]] || die "usage: crushrc-models.sh <crushrc> [provider]"
 config="$1"
 target="${2:-}"
 [[ -f "$config" ]] || die "file not found: $config"
