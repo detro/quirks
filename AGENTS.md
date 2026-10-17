@@ -61,6 +61,11 @@ For helper scripts inside `scripts/`:
 - Clearly document subcommands, arguments, and exit codes at the top of the file.
 - Perform parameter validation and check for tool dependencies early (e.g., checking if `jq` is installed).
 
+### 6. Edit Mode: No Install or Versioning Without Explicit Go-Ahead
+- **Pattern**: While editing skills, do **not** run `task install` and do **not** bump `metadata.version` until the user explicitly asks for it.
+- **Reasoning**: The user often iterates over several edits (across one or more skills) before a change is final. Installing early pushes half-finished skills into `~/.agents/skills/`, where live agents pick them up. Bumping per edit inflates versions and hides the real magnitude of the final change.
+- **Solution**: Make the edits, then stop. When the user signals the work is done, assess the cumulative change, propose the SemVer bump (per the `quirks-curator` skill), and install only after approval. This overrides the curator's default flow of bumping the version as part of each edit.
+
 ---
 
 ## ⚠️ Important Gotchas & Non-Obvious Patterns
@@ -78,7 +83,7 @@ For helper scripts inside `scripts/`:
   ```
 
 ### 2. Development Loop & Manual Installation
-- A simple development loop is configured in this repository. Once a new skill is created or an existing one is updated, use the `task install` command (or simply `task` since it is the default task) to refresh/install the skills in the generic `~/.agents/skills/` directory that executing agents read:
+- A simple development loop is configured in this repository. Once a new skill is created or an existing one is updated, **and the user has explicitly asked to install** (see Development Convention 6), use the `task install` command (or simply `task` since it is the default task) to refresh/install the skills in the generic `~/.agents/skills/` directory that executing agents read:
   ```bash
   task install
   ```
