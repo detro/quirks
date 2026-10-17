@@ -83,6 +83,10 @@ For helper scripts inside `scripts/`:
   task install
   ```
 - Under the hood, this deletes and replaces each skill directory present in this repository, while preserving other external skill directories.
+- To remove installed skills, run `task uninstall` (removes every skill of this repository, preserving external skill directories) or `task uninstall -- <skill-name>` (removes one installed skill, including one already deleted from this repository). It exits with an error when the skill isn't installed or the name isn't a valid skill name:
+  ```bash
+  task uninstall -- <skill-name>
+  ```
 - You can list the skills present in this repository, check their defined version versus their installed version, and detect any mismatches by running:
   ```bash
   task list

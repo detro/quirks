@@ -15,6 +15,51 @@ tasks:
           fi
         done
 
+  uninstall:
+    desc: 'Uninstall all Quirks (skills) of this repo, or one with: task uninstall -- <skill-name>'
+    silent: true
+    env:
+      SKILL_NAME: '{{.CLI_ARGS}}'
+    cmds:
+      - |
+        skills_dir="$HOME/.agents/skills"
+
+        if [ -z "$SKILL_NAME" ]; then
+          removed=0
+          for skill_path in skills/*; do
+            if [ -d "$skill_path" ]; then
+              skill_name=$(basename "$skill_path")
+              if [ -d "$skills_dir/$skill_name" ]; then
+                rm -rf "$skills_dir/$skill_name"
+                echo "Uninstalled $skill_name"
+                removed=$((removed + 1))
+              fi
+            fi
+          done
+          if [ "$removed" -eq 0 ]; then
+            echo "No skills from this repo are installed in $skills_dir"
+          fi
+          exit 0
+        fi
+
+        set -- $SKILL_NAME
+        if [ "$#" -ne 1 ]; then
+          echo "Error: expected one skill name, got $#: $SKILL_NAME" >&2
+          exit 1
+        fi
+        if ! printf '%s' "$SKILL_NAME" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*$'; then
+          echo "Error: '$SKILL_NAME' is not a valid skill name (lowercase letters, digits and single hyphens only)" >&2
+          exit 1
+        fi
+        if [ ! -d "$skills_dir/$SKILL_NAME" ]; then
+          echo "Error: skill '$SKILL_NAME' is not installed in $skills_dir" >&2
+          installed=$(ls "$skills_dir" 2>/dev/null | tr '\n' ' ')
+          echo "Installed skills: ${installed:-none}" >&2
+          exit 1
+        fi
+        rm -rf "$skills_dir/$SKILL_NAME"
+        echo "Uninstalled $SKILL_NAME"
+
   list:
     desc: List Quirks (skills) present in this repo and their version
     silent: true

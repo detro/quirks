@@ -55,6 +55,7 @@ skill, an obvious next step is to _install_ them.
 
 To do such thing I provide the following commands:
 - `task install`: Deletes and copies (replaces) this repository's skill directories into the `~/.agents/skills/` folder, preserving any other external skill directories.
+- `task uninstall`: Removes this repository's skills from the `~/.agents/skills/` folder, preserving any other external skill directories. Use `task uninstall -- <skill-name>` to remove a single installed skill (it fails with an error if that skill isn't installed).
 - `task list`: Generates a Markdown table rendered with `glow` listing all skills in the repository, their repo version, installed version, and whether they are up-to-date or out-of-sync.
 
 I recommend using [asdf](https://asdf-vm.com/) to install the [tools used in this repository](.tool-versions).
