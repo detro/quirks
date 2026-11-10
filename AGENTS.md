@@ -53,6 +53,7 @@ When adding new skills or editing existing ones, adhere to the following princip
 - **Pattern**: Helper scripts (e.g., `catwalk.sh`) must **not** perform HTTP requests (e.g., via `curl` or `gh`).
 - **Reasoning**: External network calls inside scripts are fragile and depend on the execution environment's networking tools.
 - **Solution**: The agent should use its native high-level platform tools (like Crush's `fetch`/`download` or equivalent) to fetch any external data, save it to local temporary files, and pass those files to the helper script for processing.
+- **Exception**: A script may make a request when it needs a secret that native tools cannot send (e.g., an `Authorization` header). `skills/crush-config-manage-models/scripts/litellm-fetch.sh` does this so the API key stays out of the agent's context, argv, and output. Such scripts must read secrets from environment variables (by name, never by value), never print them, and never echo response bodies on error.
 
 ### 5. Shell Scripting Guidelines
 For helper scripts inside `scripts/`:

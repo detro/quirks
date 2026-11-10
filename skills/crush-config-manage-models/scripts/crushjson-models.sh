@@ -7,7 +7,10 @@ set -euo pipefail
 # crush.json files and prints a sorted JSON array of records shaped as
 # {provider, id, ...model fields}. Later files win on duplicate provider/id, so
 # pass files from lowest to highest precedence.
-# --strict fails when a model omits a field required by the Crush JSON schema.
+# --strict fails when a model omits a field of the current Crush model layout
+# (id, name, context_window, default_max_tokens, pricing.input, pricing.output,
+# capabilities.vision, reasoning.thinking) or still uses legacy flat fields
+# (cost_per_1m_*, can_reason, reasoning_levels, supports_attachments, ...).
 # --provider filters by exact, case-sensitive provider key.
 # Exit codes: 0 success, 1 invalid arguments, file, JSON, shape, or missing jq.
 
@@ -45,11 +48,25 @@ fi
 "$jq_bin" --version >/dev/null 2>&1 || die "jq is present but not executable in this environment"
 
 normalize='
-def required: [
-  "id", "name", "cost_per_1m_in", "cost_per_1m_out", "cost_per_1m_in_cached",
-  "cost_per_1m_out_cached", "context_window", "default_max_tokens",
-  "can_reason", "supports_attachments"
+def legacy: [
+  "cost_per_1m_in", "cost_per_1m_out", "cost_per_1m_in_cached",
+  "cost_per_1m_out_cached", "can_reason", "reasoning_levels",
+  "default_reasoning_effort", "supports_attachments"
 ];
+def missing_fields:
+  . as $model
+  | [
+      (["id", "name", "context_window", "default_max_tokens"][]
+        | select($model[.] == null)),
+      (if ($model.pricing | type) != "object" then "pricing"
+       else (["input", "output"][] | select($model.pricing[.] == null) | "pricing." + .) end),
+      (if ($model.capabilities | type) != "object" or $model.capabilities.vision == null
+       then "capabilities.vision" else empty end),
+      (if ($model.reasoning | type) != "object" or ($model.reasoning.thinking | type) != "string"
+       then "reasoning.thinking" else empty end)
+    ];
+def legacy_fields:
+  . as $model | [legacy[] | select(. as $field | $model | has($field))];
 if type != "object" then error("expected a crush.json object") else . end
 | (.providers // {})
 | if type != "object" then error("providers must be an object") else . end
@@ -62,9 +79,12 @@ if type != "object" then error("expected a crush.json object") else . end
         if type != "object" then error("providers[\"" + $provider + "\"].models entries must be objects") else . end
         | if (.id | type) == "string" and (.id | length) > 0 then . else error("every model must contain a non-empty string id") end
         | . as $model
-        | (required - ($model | keys)) as $missing
-        | if $strict and ($missing | length) > 0
-          then error("model \"" + $provider + "/" + $model.id + "\" is missing required fields: " + ($missing | join(", ")))
+        | ($model | missing_fields) as $missing
+        | ($model | legacy_fields) as $old
+        | if $strict and (($missing | length) > 0 or ($old | length) > 0)
+          then error("model \"" + $provider + "/" + $model.id + "\""
+            + (if ($missing | length) > 0 then " is missing required fields: " + ($missing | join(", ")) else "" end)
+            + (if ($old | length) > 0 then (if ($missing | length) > 0 then "; " else " " end) + "uses legacy fields: " + ($old | join(", ")) else "" end))
           else . end
         | {provider: $provider} + $model
       )
