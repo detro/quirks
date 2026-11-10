@@ -4,7 +4,7 @@ description: Scaffolds, edits, and curates agent skills (quirks) for the Quirks 
 license: Apache-2.0
 metadata:
   author: Ivan De Marino (http://github.com/detro)
-  version: 1.1.0
+  version: 1.2.0
 ---
 
 # Quirks Curator
@@ -120,7 +120,7 @@ skills/<skill-name>/
 └── assets/        # Templates, mock files, images, or data files
 ```
 
-*Note: Any scripts added should adhere to the rules outlined in AGENTS.md (e.g., no external network calls inside scripts, and strict `set -euo pipefail` bash configurations).*
+*Note: Any scripts added should adhere to the rules outlined in AGENTS.md (e.g., strict `set -euo pipefail` bash configurations).*
 
 ### Step 9: Validate the skill
 
@@ -210,7 +210,6 @@ After creating or updating a skill, verify:
 | Workflow is composed of purely rigid "MUST/SHOULD" imperatives without context | Explain the reasoning behind instructions. Give future agents the cognitive framework to adapt to edge cases.            |
 | Making assumptions about complex or ambiguous requirements                     | Stop and ask the user. Use the `question` tool to gather structured inputs on design/workflow/versioning trade-offs.     |
 | Forgetting to bump the version when updating an existing skill                 | Detect if the skill exists, assess change magnitude, suggest the SemVer bump, and update frontmatter accordingly.        |
-| Hardcoded network calls in scripts                                             | Move networking to agent's native tools (e.g., `fetch` / `download`). scripts must only do computation/local transforms. |
 | Non-portable `jq` commands                                                     | Avoid `--slurpfile` in scripts and instructions. Use `--argjson` with subshell input.                                    |
 
 ## References
