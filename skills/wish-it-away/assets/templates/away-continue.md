@@ -1,14 +1,12 @@
-# [[FILL: one-line title naming the outcome of the finished work]]
+# [[FILL: one-line title naming the finished outcome]]
 
 ## Goal
 
-[[FILL: what should be true when the work is finished, in one or two
-sentences. Say who benefits and why it matters.]]
+[[FILL: what should be true when the work is finished, who benefits, and why it matters (1-2 sentences).]]
 
 ## Starting point
 
-The local changes attached below are work in progress. Keep them, and build on
-them to finish the work.
+The local changes attached below are work in progress. Keep them and build on them to finish the work.
 
 Done so far:
 
@@ -16,7 +14,7 @@ Done so far:
 
 Known issues in the local changes:
 
-- [[FILL: failing tests, TODOs, rough edges or shortcuts to fix; or "none"]]
+- [[FILL: failing tests, TODOs, rough edges, or shortcuts to fix; or "none"]]
 
 ## What is left
 
@@ -25,9 +23,7 @@ Known issues in the local changes:
 
 ## Context
 
-[[FILL: decisions already made and why, approaches tried and dropped, and
-anything else the agent cannot discover from the code. Paste the content of any
-page the agent must read: FORGE agents cannot open arbitrary links.]]
+[[FILL: decisions already made and why, approaches tried and dropped, and context not obvious from the code. Paste content from any page the agent must read, because FORGE agents cannot open arbitrary links.]]
 
 ## Out of scope
 
@@ -35,5 +31,4 @@ page the agent must read: FORGE agents cannot open arbitrary links.]]
 
 ## Acceptance checks
 
-- [[FILL: how to verify the finished result, as commands or observable
-  behaviour]]
+- [[FILL: commands or observable behaviour that verify the finished result]]
