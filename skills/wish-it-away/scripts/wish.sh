@@ -10,19 +10,27 @@
 #
 # Subcommands:
 #   away --type feature|bug_fix --file INSTRUCTION [--repo OWNER/NAME]
-#        [--repo-type github|gitlab] [--idempotency-key KEY] [--max-bytes N]
-#        [-C DIR] [--include-sensitive] [--keep-local] [--dry-run]
-#                                   Wish the local uncommitted work away: capture
-#                                   it as a patch (changeset.sh), build a Wish
-#                                   from INSTRUCTION plus the patch, create it,
-#                                   then stash the local changes under a label
-#                                   naming the Wish (unless --keep-local). The
-#                                   repository comes from the git remote unless
-#                                   --repo. --dry-run stops after building the
-#                                   Wish body. -C runs in DIR instead of $PWD.
-#   cleanup [--wish ID] [--dry-run] [-C DIR]
-#                                   Drop the stashes `away` made whose Wish has
-#                                   all its pull requests merged; report the
+#        [--repo-type github|gitlab] [--branch NAME] [--commit-message MSG]
+#        [--idempotency-key KEY] [-C DIR] [--include-sensitive]
+#        [--stay-on-branch] [--dry-run]
+#                                   Wish local work away via a git branch:
+#                                   if already on a feature branch, commits any
+#                                   uncommitted changes and pushes it; if on
+#                                   the default branch (or detached HEAD),
+#                                   creates a new handover branch, commits, and
+#                                   pushes it (never force-pushes). Builds a
+#                                   short Wish pointing FORGE at that branch
+#                                   (no inline diff), creates the Wish, and
+#                                   tracks the branch for cleanup after merge.
+#                                   The repository comes from the git remote
+#                                   unless --repo. --dry-run inspects and
+#                                   builds the Wish body without mutating git
+#                                   or calling FORGE. -C runs in DIR.
+#   cleanup [--wish ID] [--pr-source auto|gh|glab|forge] [--dry-run] [-C DIR]
+#                                   Delete local handover branches created by
+#                                   `away` (and any legacy stashes) once all
+#                                   PRs of their Wish are merged (checked live
+#                                   via gh/glab when available); report the
 #                                   rest.
 #   template list                   List the Wish templates and when to use
 #                                   each one.
@@ -84,8 +92,9 @@
 #                                   review.sh mark), pr_changes_requested,
 #                                   pr_feedback, pr_approved (these three need gh
 #                                   or glab and carry the reviewer text in `feedback`),
-#                                   pr_merged, pr_closed, stash_dropped, then
-#                                   final. Every event carries `table`. Prints JSON
+#                                   pr_merged, pr_closed, branch_cleaned,
+#                                   stash_dropped, then final. Every event
+#                                   carries `table`. Prints JSON
 #                                   Lines. --once exits after the first poll
 #                                   that reported a milestone, so the agent
 #                                   gets a turn to tell the user; that turn is
@@ -119,9 +128,9 @@
 #   20  watch or monitor timed out while still following (run it again)
 #   22  monitor --once reported milestones; the Wish still needs following
 #   23  another monitor is already following that Wish
-#   30-38  from changeset.sh, passed through by `away` and `cleanup`: see
-#          `changeset.sh help` (no changes, base not on the remote, too large,
-#          files that look like secrets, ...)
+#   30-37  from changeset.sh, passed through by `away` and `cleanup`: see
+#          `changeset.sh help` (no changes, files that look like secrets,
+#          not a git repo, push failed, branch/stash not found)
 
 set -euo pipefail
 
@@ -1299,11 +1308,17 @@ cmd_monitor() {
           *) reported=1 ;;
         esac
         emit "$line"
-        # Every PR merged means the work is safe on the remote, so the stash
-        # `away` left behind can go. cleanup re-checks this itself.
+        # Every PR merged means the work is safe on the default branch, so
+        # any local handover branch (or legacy stash) `away` created can go.
         if [[ "$cleanup" -eq 1 && "$all_merged" == "true" && "$(jq -r .event <<<"$line")" == "pr_merged" ]]; then
           local cleaned crc=0
-          cleaned="$(bash "$SELF" cleanup --wish "$full_id")" || crc=$?
+          cleaned="$(bash "$SELF" cleanup --wish "$full_id" --pr-source "$pr_source")" || crc=$?
+          if [[ "$crc" -eq 0 ]] && jq -e '(.branches_dropped | length) > 0' >/dev/null <<<"$cleaned"; then
+            line="$(jq -c --arg id "$full_id" '{event: "branch_cleaned", id: $id, branches_dropped,
+              title: "Local handover branch cleaned up",
+              message: "The PR merged, so the local handover branch for \($id[0:10]) was cleaned up"}' <<<"$cleaned")"
+            emit "$line"
+          fi
           if [[ "$crc" -eq 0 ]] && jq -e '(.dropped | length) > 0' >/dev/null <<<"$cleaned"; then
             line="$(jq -c --arg id "$full_id" '{event: "stash_dropped", id: $id, dropped,
               title: "Local stash dropped", message: "The PR merged, so the stashed local copy of \($id[0:10]) is gone"}' <<<"$cleaned")"
@@ -1339,19 +1354,20 @@ propagate() {
 }
 
 cmd_away() {
-  local type="" instruction="" key="" repo="" repo_type="" dir="" max_bytes=""
-  local include_sensitive=0 keep_local=0 dry_run=0
+  local type="" instruction="" key="" repo="" repo_type="" dir="" branch="" commit_msg=""
+  local include_sensitive=0 stay_on_branch=0 dry_run=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --type|-t) require_value "$@"; type="$2"; shift 2 ;;
       --file|-f) require_value "$@"; instruction="$2"; shift 2 ;;
       --repo|-r) require_value "$@"; repo="$2"; shift 2 ;;
       --repo-type) require_value "$@"; repo_type="$2"; shift 2 ;;
+      --branch|-b) require_value "$@"; branch="$2"; shift 2 ;;
+      --commit-message|-m) require_value "$@"; commit_msg="$2"; shift 2 ;;
       --idempotency-key) require_value "$@"; key="$2"; shift 2 ;;
-      --max-bytes) require_value "$@"; require_int "$1" "$2"; max_bytes="$2"; shift 2 ;;
       -C) require_value "$@"; dir="$2"; shift 2 ;;
       --include-sensitive) include_sensitive=1; shift ;;
-      --keep-local) keep_local=1; shift ;;
+      --stay-on-branch) stay_on_branch=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       *) usage_error "unknown away option: $1" ;;
     esac
@@ -1366,12 +1382,16 @@ cmd_away() {
   [[ -z "$dir" ]] || cd "$dir" 2>/dev/null || usage_error "cannot enter directory: $dir"
   need_tools
 
+  local slug
+  slug="$(awk 'NF { sub(/^#+[[:space:]]*/, ""); print; exit }' "$instruction")"
+
   local workdir meta rc=0
   workdir="$(mktemp -d "$(tmp_root)/wish-it-away.XXXXXX")"
-  local -a capture_args=(capture --out "$workdir")
-  [[ "$include_sensitive" -eq 0 ]] || capture_args+=(--include-sensitive)
-  [[ -z "$max_bytes" ]] || capture_args+=(--max-bytes "$max_bytes")
-  meta="$(bash "$CHANGESET" "${capture_args[@]}")" || rc=$?
+  local -a inspect_args=(inspect)
+  [[ -z "$branch" ]] || inspect_args+=(--branch "$branch")
+  [[ -z "$slug" ]] || inspect_args+=(--slug "$slug")
+  [[ "$include_sensitive" -eq 0 ]] || inspect_args+=(--include-sensitive)
+  meta="$(bash "$CHANGESET" "${inspect_args[@]}")" || rc=$?
   [[ "$rc" -eq 0 ]] || propagate "$meta" "$rc"
   printf '%s\n' "$meta" >"$workdir/meta.json"
 
@@ -1379,56 +1399,96 @@ cmd_away() {
   [[ -n "$repo_type" ]] || repo_type="$(jq -r '.repository_type // "github"' <<<"$meta")"
   [[ -n "$repo" ]] || fail 7 unknown_repo "could not tell the repository from the git remote; pass --repo OWNER/NAME"
 
+  if [[ "$dry_run" -eq 1 ]]; then
+    local composed
+    composed="$(bash "$CHANGESET" compose --meta "$workdir/meta.json" --instruction "$instruction" --out "$workdir/wish.md")" || rc=$?
+    [[ "$rc" -eq 0 ]] || propagate "$composed" "$rc"
+    local preview
+    preview="$(jq -c --arg repo "$repo" --arg type "$repo_type" '{
+        repository: $repo, repository_type: $type, remote, base_branch, base_sha,
+        current_branch, branch, will_create_branch, has_uncommitted, commits_ahead,
+        file_count, files, insertions, deletions, binary_files, warnings
+      }' <<<"$meta")"
+    jq -n --argjson h "$preview" --arg body "$workdir/wish.md" \
+      '{ok: true, dry_run: true, body_path: $body, handover: $h}'
+    return 0
+  fi
+
+  # Check FORGE auth and repo support BEFORE creating a branch, committing, or
+  # pushing, so auth expiry (exit 10) or unsupported repos (exit 7) never leave
+  # local git changes behind.
+  verify_repos "$repo_type" "$repo"
+
+  local target_branch
+  target_branch="$(jq -r .branch <<<"$meta")"
+  local -a push_args=(push --branch "$target_branch")
+  [[ -z "$slug" ]] || push_args+=(--slug "$slug")
+  [[ -z "$commit_msg" ]] || push_args+=(--commit-message "$commit_msg")
+  [[ "$include_sensitive" -eq 0 ]] || push_args+=(--include-sensitive)
+  [[ "$stay_on_branch" -eq 0 ]] || push_args+=(--stay-on-branch)
+  local pushed
+  pushed="$(bash "$CHANGESET" "${push_args[@]}")" || rc=$?
+  [[ "$rc" -eq 0 ]] || propagate "$pushed" "$rc"
+  printf '%s\n' "$pushed" >"$workdir/pushed.json"
+
   local composed
-  composed="$(bash "$CHANGESET" compose --meta "$workdir/meta.json" --instruction "$instruction" --out "$workdir/wish.md")" || rc=$?
+  composed="$(bash "$CHANGESET" compose --meta "$workdir/pushed.json" --instruction "$instruction" --out "$workdir/wish.md")" || rc=$?
   [[ "$rc" -eq 0 ]] || propagate "$composed" "$rc"
 
   local summary
   summary="$(jq -c --arg repo "$repo" --arg type "$repo_type" '{
-      repository: $repo, repository_type: $type, base_sha, base_branch, base_is_tip,
-      file_count, files, insertions, deletions, binary_files, bytes, sha256, patch_path
-    }' <<<"$meta")"
+      repository: $repo, repository_type: $type, remote, base_branch,
+      branch, head_sha, created_branch, created_commit, commits_ahead,
+      returned_to_branch, restore, file_count, files, insertions, deletions,
+      binary_files, warnings
+    }' <<<"$pushed")"
 
-  if [[ "$dry_run" -eq 1 ]]; then
-    jq -n --argjson c "$summary" --arg body "$workdir/wish.md" \
-      '{ok: true, dry_run: true, body_path: $body, changeset: $c}'
-    return 0
-  fi
-
-  # The instruction was checked above; the appended patch may legitimately
-  # contain the placeholder marker (for example when it edits these templates).
-  local -a create_args=(create --type "$type" --repo "$repo" --repo-type "$repo_type" --file "$workdir/wish.md" --skip-fill-check)
+  local -a create_args=(create --type "$type" --repo "$repo" --repo-type "$repo_type" --file "$workdir/wish.md" --no-verify-repos --skip-fill-check)
   [[ -z "$key" ]] || create_args+=(--idempotency-key "$key")
   local created
   created="$(bash "$SELF" "${create_args[@]}")" || rc=$?
-  [[ "$rc" -eq 0 ]] || propagate "$(jq -c --arg body "$workdir/wish.md" '. + {body_path: $body}' <<<"$created")" "$rc"
+  [[ "$rc" -eq 0 ]] || propagate "$(jq -c --arg body "$workdir/wish.md" --argjson h "$summary" '. + {body_path: $body, handover: $h}' <<<"$created")" "$rc"
 
-  # The Wish now owns the work. Stash it, so the user does not keep editing the
-  # same change in two places, but keep it recoverable until the PR merges.
-  local wish_id local_state stashed
+  local wish_id
   wish_id="$(jq -r .id <<<"$created")"
-  if [[ "$keep_local" -eq 1 ]]; then
-    local_state='{"stashed": false, "reason": "--keep-local"}'
-  else
-    stashed="$(bash "$CHANGESET" stash --wish-id "$wish_id" --expect-sha256 "$(jq -r .sha256 <<<"$meta")")" || rc=$?
-    if [[ "$rc" -eq 0 ]]; then
-      local_state="$(jq -c '{stashed: true, stash_sha, message, restore}' <<<"$stashed")"
-    else
-      local_state="$(jq -c '{stashed: false, error: .error, kind: .kind}' <<<"$stashed")"
-    fi
-  fi
-  jq --argjson c "$summary" --argjson l "$local_state" --arg body "$workdir/wish.md" \
-    '. + {changeset: $c, local: $l, body_path: $body}' <<<"$created"
+  bash "$CHANGESET" track \
+    --wish-id "$wish_id" \
+    --branch "$(jq -r .branch <<<"$pushed")" \
+    --created-branch "$(jq -r .created_branch <<<"$pushed")" \
+    --base-branch "$(jq -r .base_branch <<<"$pushed")" \
+    --head-sha "$(jq -r .head_sha <<<"$pushed")" >/dev/null || true
+
+  jq --argjson h "$summary" --arg body "$workdir/wish.md" \
+    '. + {handover: $h, body_path: $body}' <<<"$created"
 }
 
-# Drop the stashes `away` made once their Wish's pull requests are all merged.
-# Anything else is kept and reported, because the stash may be the only copy
-# of the work if the Wish ended without a merged PR.
+# Fetch a Wish with live PR status (enriched via gh/glab when available) so
+# cleanup sees merged PRs immediately rather than waiting for FORGE to sync.
+get_wish_live() {
+  local id="$1" rc=0 wish_json
+  run_forge wish get "$id" --last 0 || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    local kind code
+    read -r kind code <<<"$(classify_forge_error)"
+    [[ "$kind" != "auth" ]] || fail 10 auth "$(forge_error_message)"
+    forge_error_message
+    return "$rc"
+  fi
+  wish_json="$FORGE_OUT"
+  [[ "$USE_GH" -eq 0 && "$USE_GLAB" -eq 0 ]] || wish_json="$(enrich_prs 0 <<<"$wish_json")"
+  jq --argjson stops "$STOP_STATES" --arg base "$SHORT_LINK_BASE" "$JQ_DEFS"'
+    {id, short_url: ($base + (.id | short_id)), status, stop: (.status | is_stop), pull_requests: prs}' <<<"$wish_json"
+}
+
+# Clean up local handover branches created by `away` (and any legacy stashes)
+# once all PRs of their Wish are merged. Pre-existing feature branches and
+# unmerged work are kept and reported.
 cmd_cleanup() {
-  local wish="" dir="" dry_run=0
+  local wish="" dir="" pr_source="auto" dry_run=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --wish) require_value "$@"; wish="$2"; shift 2 ;;
+      --pr-source) require_value "$@"; pr_source="$2"; shift 2 ;;
       -C) require_value "$@"; dir="$2"; shift 2 ;;
       --dry-run) dry_run=1; shift ;;
       *) usage_error "unknown cleanup option: $1" ;;
@@ -1436,13 +1496,57 @@ cmd_cleanup() {
   done
   [[ -z "$dir" ]] || cd "$dir" 2>/dev/null || usage_error "cannot enter directory: $dir"
   need_tools
+  resolve_pr_source "$pr_source"
 
-  local stashes rc=0
+  local branches stashes rc=0
+  branches="$(bash "$CHANGESET" branches)" || rc=$?
+  [[ "$rc" -eq 0 ]] || propagate "$branches" "$rc"
   stashes="$(bash "$CHANGESET" stashes)" || rc=$?
   [[ "$rc" -eq 0 ]] || propagate "$stashes" "$rc"
 
-  local -a dropped=() kept=()
-  local entry id sha got dropped_json
+  local -a branches_dropped=() branches_kept=() dropped=() kept=()
+  local entry id sha branch got dropped_json
+
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    id="$(jq -r .wish_id <<<"$entry")"
+    branch="$(jq -r .branch <<<"$entry")"
+    if [[ -n "$wish" && "$id" != "$wish"* && "$wish" != "$id"* ]]; then
+      continue
+    fi
+    rc=0
+    got="$(get_wish_live "$id")" || rc=$?
+    case "$rc" in
+      0) ;;
+      10) propagate "$got" 10 ;;
+      *)
+        branches_kept+=("$(jq -n --arg id "$id" --arg b "$branch" --arg e "${got:-unknown error}" \
+          '{wish_id: $id, branch: $b, reason: "could not read the Wish: \($e)"}')")
+        continue ;;
+    esac
+    if jq -e '(.pull_requests | length) > 0 and all(.pull_requests[]; (.status // "" | ascii_downcase) == "merged")' >/dev/null <<<"$got"; then
+      if [[ "$dry_run" -eq 1 ]]; then
+        branches_dropped+=("$(jq -n --arg id "$id" --arg b "$branch" '{wish_id: $id, branch: $b, would_drop: true}')")
+      else
+        rc=0
+        dropped_json="$(bash "$CHANGESET" drop-branch --wish-id "$id")" || rc=$?
+        if [[ "$rc" -eq 0 ]]; then
+          branches_dropped+=("$(jq -c '{wish_id, branch, deleted_local, reason}' <<<"$dropped_json")")
+        else
+          branches_kept+=("$(jq -n --arg id "$id" --arg b "$branch" --arg e "$(jq -r .error <<<"$dropped_json")" \
+            '{wish_id: $id, branch: $b, reason: "cleanup failed: \($e)"}')")
+        fi
+      fi
+    else
+      branches_kept+=("$(jq -c --arg b "$branch" '{wish_id: .id, short_url, status, branch: $b,
+        pull_requests: [.pull_requests[] | {url, status}],
+        reason: (if (.pull_requests | length) == 0 and .stop then
+                   "the Wish ended (\(.status)) without a pull request; inspect or resume with: git checkout \($b)"
+                 elif (.pull_requests | length) == 0 then "no pull request yet"
+                 else "pull request not merged yet" end)}' <<<"$got")")
+    fi
+  done < <(jq -c '.branches[]' <<<"$branches")
+
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     id="$(jq -r .wish_id <<<"$entry")"
@@ -1451,12 +1555,12 @@ cmd_cleanup() {
       continue
     fi
     rc=0
-    got="$(bash "$SELF" get "$id" --last 0)" || rc=$?
+    got="$(get_wish_live "$id")" || rc=$?
     case "$rc" in
       0) ;;
       10) propagate "$got" 10 ;;
       *)
-        kept+=("$(jq -n --arg id "$id" --arg sha "$sha" --arg e "$(jq -r '.error // "unknown error"' <<<"$got")" \
+        kept+=("$(jq -n --arg id "$id" --arg sha "$sha" --arg e "${got:-unknown error}" \
           '{wish_id: $id, stash_sha: $sha, reason: "could not read the Wish: \($e)"}')")
         continue ;;
     esac
@@ -1486,9 +1590,11 @@ cmd_cleanup() {
   local dry=false
   [[ "$dry_run" -eq 0 ]] || dry=true
   jq -n --argjson dry "$dry" \
+    --argjson branches_dropped "$(printf '%s\n' ${branches_dropped[@]+"${branches_dropped[@]}"} | jq -s .)" \
+    --argjson branches_kept "$(printf '%s\n' ${branches_kept[@]+"${branches_kept[@]}"} | jq -s .)" \
     --argjson dropped "$(printf '%s\n' ${dropped[@]+"${dropped[@]}"} | jq -s .)" \
     --argjson kept "$(printf '%s\n' ${kept[@]+"${kept[@]}"} | jq -s .)" \
-    '{ok: true, dry_run: $dry, dropped: $dropped, kept: $kept}'
+    '{ok: true, dry_run: $dry, branches_dropped: $branches_dropped, branches_kept: $branches_kept, dropped: $dropped, kept: $kept}'
 }
 
 main() {

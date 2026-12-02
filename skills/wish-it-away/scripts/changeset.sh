@@ -1,65 +1,81 @@
 #!/usr/bin/env bash
 #
-# changeset.sh - capture local uncommitted work as a patch FORGE can apply.
+# changeset.sh - hand over local work to FORGE via a git branch.
 #
-# LOCAL git operations only: this script never talks to FORGE or the network.
-# It never changes the index or the working tree, except `stash` and `drop`,
-# which exist to do exactly that.
-#
-# The changeset is every uncommitted change in the repository: staged,
-# unstaged and untracked files (ignored files excluded), as a binary-safe diff
-# against HEAD. HEAD must already be on a remote branch, because FORGE agents
-# clone from the remote and must find the base commit there.
+# Instead of pasting a large diff into the FORGE prompt (which bloats chat
+# context, risks truncation, and fails on large/binary changes), this script
+# puts local work on a branch, pushes it to the remote, and writes a short
+# handover section naming the branch and commit SHA for FORGE to fetch.
 #
 # Every subcommand prints one JSON document on stdout; failures print
 # {"ok": false, "kind": ..., "error": ...} and exit non-zero.
 #
 # Subcommands:
-#   capture [--out DIR] [--max-bytes N] [--include-sensitive]
-#                         Write the changeset to DIR/changeset.patch (default
-#                         DIR: a new temporary directory) and print its
-#                         metadata: repository, base commit and branch, files,
-#                         size, SHA-256. Refuses files that look like secrets
-#                         unless --include-sensitive. --max-bytes defaults to
-#                         900000, leaving room in FORGE's 1 MiB Wish limit.
+#   inspect [--branch NAME] [--slug TEXT] [--include-sensitive]
+#                         Read-only inspection of the repository: detects
+#                         uncommitted changes and local commits ahead of the
+#                         base branch, chooses or validates the handover
+#                         branch, and checks for secret-like files. Never
+#                         modifies git state or contacts the network.
+#   push [--branch NAME] [--slug TEXT] [--commit-message MSG]
+#        [--include-sensitive] [--stay-on-branch]
+#                         Create the handover branch if on the default branch
+#                         or detached HEAD, commit uncommitted changes if any,
+#                         and push the branch to the remote (never force-push).
+#                         Returns to the default branch when a new handover
+#                         branch was created from a clean base tip (unless
+#                         --stay-on-branch).
 #   compose --meta FILE --instruction FILE [--out FILE]
-#                         Build the Wish body: the instruction, then the
-#                         changeset with steps to apply and verify it. FILE for
-#                         --meta is capture's JSON output, saved to a file.
-#   stash --wish-id ID --expect-sha256 SHA
-#                         Stash the changeset (git stash --include-untracked),
-#                         labelled with the Wish id. Refuses if the work has
-#                         changed since capture, so the stash holds exactly
-#                         what the Wish received.
-#   stashes               List stashes made by this skill, with their Wish ids.
-#   drop --wish-id ID     Drop the stash labelled with that Wish id (prefix
-#                         match).
+#                         Build the Wish body: the instruction, followed by a
+#                         short section pointing FORGE at the handover branch
+#                         and commit SHA (no inline diff).
+#   track --wish-id ID --branch NAME --created-branch true|false
+#         --base-branch NAME --head-sha SHA
+#                         Record a handover branch for later cleanup.
+#   branches              List tracked handover branches for this repository.
+#   drop-branch --wish-id ID
+#                         Untrack a handover branch and delete it locally if
+#                         this skill created it and it is not checked out.
+#   stashes               List legacy wish-it-away stashes in this repository.
+#   drop --wish-id ID     Drop a legacy wish-it-away stash by Wish id.
 #
 # Run it from anywhere inside the repository.
+#
+# Environment:
+#   WISH_IT_AWAY_STATE_DIR  where handover branch tracking is stored (shared
+#                           with wish.sh monitor; default:
+#                           ~/.local/state/wish-it-away/monitor).
 #
 # Exit codes:
 #   0   success
 #   1   usage error
-#   2   missing dependency (git, jq, iconv, or a SHA-256 tool)
-#   30  no uncommitted changes to capture
-#   31  HEAD is not on any remote branch (push or fetch first)
-#   32  changeset too large for a Wish
+#   2   missing dependency (git or jq)
+#   7   repository has no git remote
+#   30  no uncommitted changes or local commits ahead of the base branch
 #   33  files that look like secrets are in the changeset
 #   34  not inside a git work tree, or the repository has no commits
-#   36  the work changed since capture; nothing was stashed
-#   37  no stash for that Wish id
-#   38  the captured patch does not apply to HEAD (should never happen)
+#   35  git push failed (network, auth, or non-fast-forward)
+#   37  no tracked branch or legacy stash for that Wish id
 
 set -euo pipefail
 
 readonly PROG="${0##*/}"
 readonly STASH_TAG="wish-it-away:"
-readonly WISH_TEXT_LIMIT=1048576
 
 # TMPDIR often ends with a slash on macOS; strip it so paths stay tidy.
 tmp_root() {
   local root="${TMPDIR:-/tmp}"
   printf '%s\n' "${root%/}"
+}
+
+state_dir() {
+  local dir="${WISH_IT_AWAY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/wish-it-away/monitor}"
+  mkdir -p "$dir"
+  printf '%s\n' "$dir"
+}
+
+branches_file() {
+  printf '%s/handover-branches.json\n' "$(state_dir)"
 }
 
 usage() {
@@ -89,26 +105,10 @@ require_value() {
 need_tools() {
   command -v jq >/dev/null 2>&1 || fail 2 missing_dependency "jq is not installed"
   command -v git >/dev/null 2>&1 || fail 2 missing_dependency "git is not installed"
-  command -v iconv >/dev/null 2>&1 || fail 2 missing_dependency "iconv is not installed"
-  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-    fail 2 missing_dependency "neither sha256sum nor shasum is installed"
-  fi
 }
 
-sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
-}
-
-file_bytes() {
-  wc -c <"$1" | tr -d ' '
-}
-
-# All git commands run from the top level, so paths in the patch and in
-# `git add -A` cover the whole repository whatever the caller's directory.
+# All git commands run from the top level, so paths and `git add -A` cover the
+# whole repository whatever the caller's working directory.
 REPO_ROOT=""
 enter_repo() {
   REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" \
@@ -116,82 +116,6 @@ enter_repo() {
   cd "$REPO_ROOT"
   git rev-parse --verify --quiet HEAD >/dev/null \
     || fail 34 not_a_repo "the repository has no commits, so there is no base commit for FORGE"
-}
-
-# Write the changeset patch to $1 without touching the real index: a throwaway
-# index starts from HEAD and takes every change with `git add -A`, which also
-# picks up untracked files and honours .gitignore, exactly like a commit would.
-write_patch() {
-  local out="$1" tmpdir status path
-  tmpdir="$(mktemp -d)"
-  : >"$tmpdir/attributes"
-  export GIT_INDEX_FILE="$tmpdir/index"
-  git read-tree HEAD
-  git add -A -- . >/dev/null 2>&1
-  git -c core.quotePath=false diff --cached --name-status --no-renames HEAD >"$out.names"
-
-  # The Wish travels as JSON text, where bytes that are not valid UTF-8 get
-  # replaced and the patch would no longer match its checksum. Git prints such
-  # files as text when they hold no NUL byte, so mark them binary: git then
-  # encodes them as base85, which is plain ASCII.
-  while IFS=$'\t' read -r status path; do
-    [[ -n "$path" ]] || continue
-    if { [[ -f "$path" ]] && ! is_utf8 <"$path"; } \
-      || { [[ "$status" != "A" ]] && ! git cat-file blob "HEAD:$path" 2>/dev/null | is_utf8; }; then
-      printf '/%s binary\n' "$(printf '%s' "$path" | sed -e 's/[][*?\\]/\\&/g' -e 's/ /[[:space:]]/g')" >>"$tmpdir/attributes"
-    fi
-  done <"$out.names"
-
-  local -a git_cfg=(-c core.quotePath=false)
-  [[ ! -s "$tmpdir/attributes" ]] || git_cfg+=(-c "core.attributesFile=$tmpdir/attributes")
-  git "${git_cfg[@]}" diff --cached --binary --full-index --no-color --no-ext-diff HEAD >"$out"
-  git "${git_cfg[@]}" diff --cached --numstat --no-renames HEAD >"$out.numstat"
-  unset GIT_INDEX_FILE
-  rm -rf "$tmpdir"
-}
-
-is_utf8() {
-  iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
-}
-
-# Prove the patch applies to HEAD, using another throwaway index, so a broken
-# patch is caught here instead of by a cloud agent an hour later.
-check_patch_applies() {
-  local patch="$1" tmpdir rc=0
-  tmpdir="$(mktemp -d)"
-  GIT_INDEX_FILE="$tmpdir/index" git read-tree HEAD
-  GIT_INDEX_FILE="$tmpdir/index" git apply --cached --check --binary "$patch" 2>"$tmpdir/err" || rc=$?
-  if [[ "$rc" -ne 0 ]]; then
-    local err
-    err="$(cat "$tmpdir/err")"
-    rm -rf "$tmpdir"
-    fail 38 patch_check_failed "the captured patch does not apply to HEAD: $err"
-  fi
-  rm -rf "$tmpdir"
-}
-
-# Pick the remote branch the Wish should start from: the current branch's
-# upstream when it contains HEAD, else the remote's default branch, else any
-# remote branch containing HEAD. Prints "remote<TAB>branch".
-resolve_base_branch() {
-  local -a containing=()
-  local ref upstream default_ref
-  while IFS= read -r ref; do
-    [[ -n "$ref" && "$ref" != */HEAD ]] && containing+=("$ref")
-  done < <(git for-each-ref --contains HEAD --format='%(refname:short)' refs/remotes)
-  [[ ${#containing[@]} -gt 0 ]] || return 1
-
-  upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
-  default_ref="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-  local pick="" candidate
-  for candidate in "$upstream" "$default_ref"; do
-    [[ -n "$candidate" ]] || continue
-    for ref in "${containing[@]}"; do
-      if [[ "$ref" == "$candidate" ]]; then pick="$ref"; break 2; fi
-    done
-  done
-  [[ -n "$pick" ]] || pick="${containing[0]}"
-  printf '%s\t%s\n' "${pick%%/*}" "${pick#*/}"
 }
 
 # Turn a remote URL into "type<TAB>owner/name", or nothing when the host is not
@@ -213,6 +137,71 @@ parse_remote_url() {
   printf '%s\t%s\n' "$type" "$path"
 }
 
+resolve_remote() {
+  local cur="$1" r=""
+  if [[ -n "$cur" ]]; then
+    r="$(git config "branch.$cur.remote" 2>/dev/null || true)"
+  fi
+  if [[ -z "$r" ]] && git remote get-url origin >/dev/null 2>&1; then
+    r="origin"
+  fi
+  if [[ -z "$r" ]]; then
+    r="$(git remote | head -n 1 || true)"
+  fi
+  [[ -n "$r" ]] || fail 7 unknown_repo "repository has no git remote; cannot push a handover branch for FORGE"
+  printf '%s\n' "$r"
+}
+
+resolve_default_branch() {
+  local remote="$1" ref=""
+  ref="$(git symbolic-ref --quiet --short "refs/remotes/$remote/HEAD" 2>/dev/null || true)"
+  if [[ -n "$ref" ]]; then
+    printf '%s\n' "${ref#"$remote/"}"
+    return 0
+  fi
+  local candidate
+  for candidate in main master; do
+    if git show-ref --verify --quiet "refs/remotes/$remote/$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  for candidate in main master; do
+    if git show-ref --verify --quiet "refs/heads/$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  printf 'main\n'
+}
+
+slugify() {
+  local raw="$1" s
+  s="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+  s="${s:0:36}"
+  s="${s%-}"
+  [[ -n "$s" ]] || s="handover"
+  printf '%s\n' "$s"
+}
+
+rand_hex4() {
+  od -An -N2 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+generate_branch_name() {
+  local remote="$1" slug="$2" candidate i
+  slug="$(slugify "$slug")"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    candidate="wish/${slug}-$(rand_hex4)"
+    if ! git show-ref --verify --quiet "refs/heads/$candidate" \
+      && ! git show-ref --verify --quiet "refs/remotes/$remote/$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  fail 1 usage "could not generate a unique handover branch name; pass --branch NAME"
+}
+
 # Basenames that usually hold credentials. Example and template files are
 # allowed because they are meant to be committed.
 is_sensitive() {
@@ -227,41 +216,54 @@ is_sensitive() {
   return 1
 }
 
-cmd_capture() {
-  local out="" max_bytes=900000 include_sensitive=0
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --out) require_value "$@"; out="$2"; shift 2 ;;
-      --max-bytes) require_value "$@"; [[ "$2" =~ ^[0-9]+$ ]] || usage_error "--max-bytes must be a number"; max_bytes="$2"; shift 2 ;;
-      --include-sensitive) include_sensitive=1; shift ;;
-      *) usage_error "unknown capture option: $1" ;;
-    esac
-  done
-  need_tools
+# Collect repository and changeset facts without modifying the index or
+# working tree. Sets globals used by cmd_inspect and cmd_push.
+INSPECT_JSON=""
+INSPECT_REMOTE=""
+INSPECT_BASE_BRANCH=""
+INSPECT_BASE_SHA=""
+INSPECT_CURRENT_BRANCH=""
+INSPECT_BRANCH=""
+INSPECT_WILL_CREATE=0
+INSPECT_HAS_UNCOMMITTED=0
+INSPECT_COMMITS_AHEAD=0
+
+inspect_repo() {
+  local req_branch="$1" slug="$2" include_sensitive="$3"
   enter_repo
-  if [[ -z "$out" ]]; then
-    out="$(mktemp -d "$(tmp_root)/wish-it-away.XXXXXX")"
+
+  local cur=""
+  cur="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  local remote base_branch
+  remote="$(resolve_remote "$cur")"
+  base_branch="$(resolve_default_branch "$remote")"
+
+  local on_default=false
+  if [[ -z "$cur" || "$cur" == "$base_branch" ]]; then
+    on_default=true
+  fi
+
+  local target_branch="" will_create=0
+  if [[ -n "$req_branch" ]]; then
+    git check-ref-format --branch "$req_branch" >/dev/null 2>&1 \
+      || usage_error "invalid git branch name: $req_branch"
+    [[ "$req_branch" != "$base_branch" ]] \
+      || usage_error "refusing to use default branch '$base_branch' as a handover branch; pick a feature branch name"
+    target_branch="$req_branch"
+    if [[ "$cur" == "$req_branch" ]]; then
+      will_create=0
+    elif git show-ref --verify --quiet "refs/heads/$req_branch"; then
+      usage_error "branch '$req_branch' already exists locally and is not checked out; check it out first or pick another name"
+    else
+      will_create=1
+    fi
+  elif [[ "$on_default" == "false" ]]; then
+    target_branch="$cur"
+    will_create=0
   else
-    mkdir -p "$out"
-    out="$(cd "$out" && pwd)"
+    target_branch="$(generate_branch_name "$remote" "${slug:-handover}")"
+    will_create=1
   fi
-  local patch="$out/changeset.patch"
-
-  write_patch "$patch"
-  if [[ ! -s "$patch" ]]; then
-    rm -f "$patch" "$patch.names" "$patch.numstat"
-    fail 30 no_changes "there are no uncommitted changes to wish away"
-  fi
-
-  local base_sha base remote branch
-  base_sha="$(git rev-parse HEAD)"
-  if ! base="$(resolve_base_branch)"; then
-    fail 31 base_not_on_remote \
-      "HEAD ($base_sha) is not on any remote branch, so FORGE cannot find it. Push the local commits, or fetch if the remote-tracking branches are stale" \
-      "$(jq -n --arg sha "$base_sha" '{base_sha: $sha}')"
-  fi
-  remote="${base%%$'\t'*}"
-  branch="${base#*$'\t'}"
 
   local url parsed repo_type="" repository="" warnings='[]'
   url="$(git remote get-url "$remote" 2>/dev/null || true)"
@@ -273,73 +275,221 @@ cmd_capture() {
     warnings="$(jq -c --arg r "$remote" '. + ["remote \($r) is not a recognisable GitHub or GitLab URL; pass the repository explicitly"]' <<<"$warnings")"
   fi
 
-  local base_is_tip=false
-  [[ "$(git rev-parse "refs/remotes/$remote/$branch")" == "$base_sha" ]] && base_is_tip=true
+  local base_ref="refs/remotes/$remote/$base_branch"
+  local base_sha="" merge_base="" commits_ahead=0 has_base_ref=0
+  if git show-ref --verify --quiet "$base_ref"; then
+    has_base_ref=1
+    base_sha="$(git rev-parse "$base_ref")"
+    commits_ahead="$(git rev-list --count "${base_ref}..HEAD")"
+    merge_base="$(git merge-base "$base_ref" HEAD 2>/dev/null || printf '%s' "$base_sha")"
+  else
+    base_sha="$(git rev-parse HEAD)"
+    merge_base="$base_sha"
+    warnings="$(jq -c --arg r "$base_ref" '. + ["remote tracking ref \($r) not found locally; run git fetch if commits ahead look wrong"]' <<<"$warnings")"
+  fi
 
-  # Status and path per file, from --name-status (tab separated).
-  local files sensitive='[]' path status
-  files="$(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {status: .[0], path: .[1]})' <"$patch.names")"
+  # Use a throwaway index to inspect HEAD + uncommitted changes without
+  # touching the real index or working tree.
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  GIT_INDEX_FILE="$tmpdir/index" git read-tree HEAD
+  GIT_INDEX_FILE="$tmpdir/index" git add -A -- . >/dev/null 2>&1
+
+  GIT_INDEX_FILE="$tmpdir/index" git -c core.quotePath=false diff --cached --name-status --no-renames HEAD >"$tmpdir/uncommitted.names"
+  local has_uncommitted=0
+  [[ ! -s "$tmpdir/uncommitted.names" ]] || has_uncommitted=1
+
+  local diff_base="$merge_base"
+  [[ "$has_base_ref" -eq 1 ]] || diff_base="HEAD"
+  GIT_INDEX_FILE="$tmpdir/index" git -c core.quotePath=false diff --cached --name-status --no-renames "$diff_base" >"$tmpdir/all.names"
+  GIT_INDEX_FILE="$tmpdir/index" git -c core.quotePath=false diff --cached --numstat --no-renames "$diff_base" >"$tmpdir/all.numstat"
+
+  if [[ "$has_uncommitted" -eq 0 && "$commits_ahead" -eq 0 ]]; then
+    rm -rf "$tmpdir"
+    fail 30 no_changes "there are no uncommitted changes or local commits ahead of $base_branch to wish away"
+  fi
+
+  local files sensitive='[]' status path
+  files="$(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {status: .[0], path: .[1]})' <"$tmpdir/all.names")"
   while IFS=$'\t' read -r status path; do
     [[ -n "$path" && "$status" != "D" ]] || continue
     if is_sensitive "$path"; then
-      sensitive="$(jq -c --arg p "$path" '. + [$p]' <<<"$sensitive")"
+      sensitive="$(jq -c --arg p "$path" 'if index($p) then . else . + [$p] end' <<<"$sensitive")"
     fi
-  done <"$patch.names"
+  done <"$tmpdir/all.names"
 
   local numstat
   numstat="$(jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t"))
     | {insertions: (map(select(.[0] != "-") | .[0] | tonumber) | add // 0),
        deletions: (map(select(.[1] != "-") | .[1] | tonumber) | add // 0),
-       binary_files: map(select(.[0] == "-") | .[2])}' <"$patch.numstat")"
-  rm -f "$patch.names" "$patch.numstat"
+       binary_files: map(select(.[0] == "-") | .[2])}' <"$tmpdir/all.numstat")"
+  rm -rf "$tmpdir"
 
   if [[ "$include_sensitive" -eq 0 ]] && [[ "$(jq 'length' <<<"$sensitive")" -gt 0 ]]; then
-    rm -f "$patch"
     fail 33 sensitive_files \
-      "the changeset includes files that look like secrets; the Wish text is stored in FORGE and its ticket. Remove or ignore them, or confirm with the user and pass --include-sensitive" \
+      "the changeset includes files that look like secrets; refusing to commit and push them to a remote branch. Remove or ignore them, or confirm with the user and pass --include-sensitive" \
       "$(jq -n --argjson f "$sensitive" '{sensitive_files: $f}')"
   fi
 
-  local bytes sha
-  bytes="$(file_bytes "$patch")"
-  if [[ "$bytes" -gt "$max_bytes" ]]; then
-    rm -f "$patch"
-    fail 32 too_large \
-      "the changeset is $bytes bytes, over the $max_bytes byte limit for an inline Wish. Large generated or binary files are the usual cause" \
-      "$(jq -n --argjson b "$bytes" --argjson m "$max_bytes" '{bytes: $b, max_bytes: $m}')"
-  fi
-  is_utf8 <"$patch" \
-    || fail 38 patch_check_failed "the patch is not valid UTF-8 even after marking non-text files binary; a .gitattributes rule may force them to text"
-  check_patch_applies "$patch"
-  sha="$(sha256_file "$patch")"
+  INSPECT_REMOTE="$remote"
+  INSPECT_BASE_BRANCH="$base_branch"
+  INSPECT_BASE_SHA="$base_sha"
+  INSPECT_CURRENT_BRANCH="$cur"
+  INSPECT_BRANCH="$target_branch"
+  INSPECT_WILL_CREATE="$will_create"
+  INSPECT_HAS_UNCOMMITTED="$has_uncommitted"
+  INSPECT_COMMITS_AHEAD="$commits_ahead"
 
-  jq -n \
+  local will_create_json=false has_uncommitted_json=false
+  [[ "$will_create" -eq 0 ]] || will_create_json=true
+  [[ "$has_uncommitted" -eq 0 ]] || has_uncommitted_json=true
+
+  INSPECT_JSON="$(jq -n \
     --arg root "$REPO_ROOT" --arg repository "$repository" --arg repo_type "$repo_type" \
-    --arg remote "$remote" --arg remote_url "$url" --arg base_sha "$base_sha" --arg branch "$branch" \
-    --argjson tip "$base_is_tip" --arg patch "$patch" --argjson bytes "$bytes" --arg sha "$sha" \
+    --arg remote "$remote" --arg remote_url "$url" \
+    --arg base_branch "$base_branch" --arg base_sha "$base_sha" \
+    --arg cur "$cur" --argjson on_default "$on_default" \
+    --arg branch "$target_branch" --argjson will_create "$will_create_json" \
+    --argjson has_uncommitted "$has_uncommitted_json" --argjson commits_ahead "$commits_ahead" \
+    --arg head_sha "$(git rev-parse HEAD)" \
     --argjson files "$files" --argjson stats "$numstat" --argjson sensitive "$sensitive" \
     --argjson warnings "$warnings" '
     {
-      ok: true, repo_root: $root,
+      ok: true,
+      repo_root: $root,
       repository: (if $repository == "" then null else $repository end),
       repository_type: (if $repo_type == "" then null else $repo_type end),
-      remote: $remote, remote_url: $remote_url,
-      base_sha: $base_sha, base_branch: $branch, base_is_tip: $tip,
-      patch_path: $patch, bytes: $bytes, sha256: $sha,
-      file_count: ($files | length), files: $files,
-      insertions: $stats.insertions, deletions: $stats.deletions, binary_files: $stats.binary_files,
-      sensitive_files: $sensitive, warnings: $warnings
-    }'
+      remote: $remote,
+      remote_url: $remote_url,
+      base_branch: $base_branch,
+      base_sha: $base_sha,
+      current_branch: (if $cur == "" then null else $cur end),
+      on_default_branch: $on_default,
+      branch: $branch,
+      will_create_branch: $will_create,
+      has_uncommitted: $has_uncommitted,
+      commits_ahead: $commits_ahead,
+      head_sha: (if $has_uncommitted then null else $head_sha end),
+      file_count: ($files | length),
+      files: $files,
+      insertions: $stats.insertions,
+      deletions: $stats.deletions,
+      binary_files: $stats.binary_files,
+      sensitive_files: $sensitive,
+      warnings: $warnings
+    }')"
 }
 
-# A fence must be longer than any run of tildes that starts a line in the
-# patch, or a line inside the patch could close the code block early.
-fence_for() {
-  local longest
-  longest="$(LC_ALL=C awk '{ match($0, /^~+/); if (RLENGTH > max) max = RLENGTH } END { print max + 0 }' "$1")"
-  local len=$(( longest + 1 ))
-  [[ "$len" -ge 4 ]] || len=4
-  printf '%*s' "$len" '' | tr ' ' '~'
+cmd_inspect() {
+  local req_branch="" slug="" include_sensitive=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --branch|-b) require_value "$@"; req_branch="$2"; shift 2 ;;
+      --slug) require_value "$@"; slug="$2"; shift 2 ;;
+      --include-sensitive) include_sensitive=1; shift ;;
+      *) usage_error "unknown inspect option: $1" ;;
+    esac
+  done
+  need_tools
+  inspect_repo "$req_branch" "$slug" "$include_sensitive"
+  printf '%s\n' "$INSPECT_JSON"
+}
+
+cmd_push() {
+  local req_branch="" slug="" commit_msg="" include_sensitive=0 stay_on_branch=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --branch|-b) require_value "$@"; req_branch="$2"; shift 2 ;;
+      --slug) require_value "$@"; slug="$2"; shift 2 ;;
+      --commit-message|-m) require_value "$@"; commit_msg="$2"; shift 2 ;;
+      --include-sensitive) include_sensitive=1; shift ;;
+      --stay-on-branch) stay_on_branch=1; shift ;;
+      *) usage_error "unknown push option: $1" ;;
+    esac
+  done
+  need_tools
+  inspect_repo "$req_branch" "$slug" "$include_sensitive"
+
+  local original_branch="$INSPECT_CURRENT_BRANCH"
+  local original_head
+  original_head="$(git rev-parse HEAD)"
+
+  local created_branch=false created_commit=false
+  if [[ "$INSPECT_WILL_CREATE" -eq 1 ]]; then
+    git checkout -b "$INSPECT_BRANCH" >/dev/null 2>&1
+    created_branch=true
+  fi
+
+  if [[ "$INSPECT_HAS_UNCOMMITTED" -eq 1 ]]; then
+    git add -A -- .
+    if [[ -z "$commit_msg" ]]; then
+      if [[ -n "$slug" ]]; then
+        commit_msg="wip: $(slugify "$slug") (hand off to FORGE)"
+      else
+        commit_msg="wip: hand off to FORGE"
+      fi
+    fi
+    # Use --no-verify because partial handovers (away-continue) may have
+    # unfinished checks or lint issues that FORGE is being asked to complete.
+    # Secret-like files were already checked in inspect_repo above.
+    local commit_err rc=0
+    commit_err="$(git commit --no-verify -m "$commit_msg" 2>&1 >/dev/null)" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      fail 35 push_failed "git commit failed while preparing handover branch '$INSPECT_BRANCH': $commit_err" \
+        "$(jq -n --arg b "$INSPECT_BRANCH" --argjson cb "$created_branch" '{branch: $b, created_branch: $cb}')"
+    fi
+    created_commit=true
+  fi
+
+  local head_sha
+  head_sha="$(git rev-parse HEAD)"
+
+  # Never force-push: if the remote branch diverged, stop and let the user decide.
+  local push_err rc=0
+  push_err="$(git push -u "$INSPECT_REMOTE" "$INSPECT_BRANCH" 2>&1 >/dev/null)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    fail 35 push_failed "git push to $INSPECT_REMOTE/$INSPECT_BRANCH failed: $push_err" \
+      "$(jq -n --arg b "$INSPECT_BRANCH" --arg r "$INSPECT_REMOTE" --arg sha "$head_sha" \
+        --argjson cb "$created_branch" --argjson cc "$created_commit" \
+        '{branch: $b, remote: $r, head_sha: $sha, created_branch: $cb, created_commit: $cc}')"
+  fi
+
+  local commits_ahead="$INSPECT_COMMITS_AHEAD"
+  if git show-ref --verify --quiet "refs/remotes/$INSPECT_REMOTE/$INSPECT_BASE_BRANCH"; then
+    commits_ahead="$(git rev-list --count "refs/remotes/$INSPECT_REMOTE/$INSPECT_BASE_BRANCH..$head_sha")"
+  elif [[ "$created_commit" == "true" ]]; then
+    commits_ahead=$(( commits_ahead + 1 ))
+  fi
+
+  # When we created a fresh handover branch from a clean default branch tip,
+  # switch back so the user's working tree stays clean on the default branch.
+  # When they were already on a feature branch (or had local commits on default),
+  # stay on the handover branch so no local commits are hidden.
+  local returned_to="" extra_warn=""
+  if [[ "$created_branch" == "true" && "$stay_on_branch" -eq 0 && -n "$original_branch" && "$original_branch" == "$INSPECT_BASE_BRANCH" && "$original_head" == "$INSPECT_BASE_SHA" ]]; then
+    git checkout "$original_branch" >/dev/null 2>&1
+    returned_to="$original_branch"
+  elif [[ "$created_branch" == "true" && "$original_branch" == "$INSPECT_BASE_BRANCH" && "$original_head" != "$INSPECT_BASE_SHA" ]]; then
+    extra_warn="local $original_branch still has unpushed commits; stayed on $INSPECT_BRANCH so nothing is hidden"
+  fi
+
+  jq \
+    --arg head_sha "$head_sha" \
+    --argjson created_branch "$created_branch" \
+    --argjson created_commit "$created_commit" \
+    --argjson commits_ahead "$commits_ahead" \
+    --arg returned_to "$returned_to" \
+    --arg extra_warn "$extra_warn" \
+    --arg restore "git checkout $INSPECT_BRANCH" '
+    . + {
+      head_sha: $head_sha,
+      created_branch: $created_branch,
+      created_commit: $created_commit,
+      commits_ahead: $commits_ahead,
+      returned_to_branch: (if $returned_to == "" then null else $returned_to end),
+      restore: $restore,
+      warnings: (if $extra_warn == "" then .warnings else .warnings + [$extra_warn] end)
+    } | del(.will_create_branch, .has_uncommitted)' <<<"$INSPECT_JSON"
 }
 
 cmd_compose() {
@@ -352,77 +502,184 @@ cmd_compose() {
       *) usage_error "unknown compose option: $1" ;;
     esac
   done
-  [[ -n "$meta" && -s "$meta" ]] || usage_error "--meta must name capture's JSON output file"
+  [[ -n "$meta" && -s "$meta" ]] || usage_error "--meta must name inspect or push JSON output file"
   [[ -n "$instruction" && -s "$instruction" ]] || usage_error "--instruction must name a non-empty file"
   need_tools
-  jq -e '.ok == true and (.patch_path | type == "string")' "$meta" >/dev/null 2>&1 \
-    || usage_error "--meta is not a successful capture result"
+  jq -e '.ok == true and (.branch | type == "string")' "$meta" >/dev/null 2>&1 \
+    || usage_error "--meta is not a successful inspect/push result"
 
-  local patch sha base_sha branch repository files ins del bytes
-  patch="$(jq -r .patch_path "$meta")"
-  [[ -s "$patch" ]] || usage_error "patch file from --meta is missing: $patch"
-  sha="$(jq -r .sha256 "$meta")"
-  [[ "$(sha256_file "$patch")" == "$sha" ]] || usage_error "patch file changed since capture: $patch"
-  base_sha="$(jq -r .base_sha "$meta")"
-  branch="$(jq -r .base_branch "$meta")"
+  local repository remote branch base_branch head_sha commits_ahead files ins del
   repository="$(jq -r '.repository // "the repository"' "$meta")"
-  files="$(jq -r .file_count "$meta")"
-  ins="$(jq -r .insertions "$meta")"
-  del="$(jq -r .deletions "$meta")"
-  bytes="$(jq -r .bytes "$meta")"
-  [[ -n "$out" ]] || out="$(dirname "$patch")/wish.md"
+  remote="$(jq -r '.remote // "origin"' "$meta")"
+  branch="$(jq -r .branch "$meta")"
+  base_branch="$(jq -r '.base_branch // "main"' "$meta")"
+  head_sha="$(jq -r '.head_sha // empty' "$meta")"
+  commits_ahead="$(jq -r '.commits_ahead // 0' "$meta")"
+  files="$(jq -r '.file_count // 0' "$meta")"
+  ins="$(jq -r '.insertions // 0' "$meta")"
+  del="$(jq -r '.deletions // 0' "$meta")"
+  if [[ -z "$out" ]]; then
+    out="$(mktemp "$(tmp_root)/wish-body.XXXXXX")"
+    mv "$out" "$out.md"
+    out="$out.md"
+  fi
 
-  local fence
-  fence="$(fence_for "$patch")"
+  local commit_line verify_step
+  if [[ -n "$head_sha" ]]; then
+    commit_line="- Head commit: \`$head_sha\` ($commits_ahead commit(s) ahead of \`$base_branch\`)"
+    verify_step="2. Confirm \`git rev-parse HEAD\` is \`$head_sha\`. If it does not match, stop and ask the requester."
+  else
+    commit_line="- Head commit: pending push (dry run)"
+    verify_step="2. Confirm the branch contains the requester's changes before making further edits."
+  fi
+
   {
     cat "$instruction"
     printf '\n\n---\n\n'
     cat <<EOF
-## Local changeset to start from
+## Starting branch
 
-The requester already did part of this work locally. Those changes are not on
-any branch: they are in the patch at the end of this Wish. Start from them, then
-do what the instructions above ask. If the instructions only ask for a pull
-request, the changes are complete: open the PR without changing them, except to
-fix failing checks.
+The requester's code changes are already pushed to a branch on the remote. Start
+from that branch, then do what the instructions above ask. If the instructions
+only ask for a pull request, the changes are complete: open the PR from this
+branch without changing the code, except to fix failing checks.
 
 - Repository: \`$repository\`
-- Base commit: \`$base_sha\` (on \`$branch\`)
-- Patch: $files files, +$ins -$del lines, $bytes bytes
-- Patch SHA-256: \`$sha\`
+- Handover branch: \`$branch\` (pushed to \`$remote\`)
+- Base branch: \`$base_branch\`
+$commit_line
+- Scope of changes: $files file(s), +$ins -$del lines
 
-### How to apply it
+### How to pick it up
 
-1. Create your working branch from the base commit:
-   \`git checkout -b <branch-name> $base_sha\`
-2. Save everything between the two \`$fence\` fence lines below, exactly and
-   without the fence lines, to \`/tmp/wish.patch\`. The file ends with a newline.
-3. Check it: \`sha256sum /tmp/wish.patch\` must print \`$sha\`. If it does not,
-   the patch was damaged on the way: stop and ask the requester, do not
-   reconstruct it by hand.
-4. Apply it with \`git apply --index --binary /tmp/wish.patch\` and commit the
-   result as the first commit on the branch.
-5. If \`$branch\` has moved on since the base commit, rebase onto it and
-   resolve any conflicts, keeping the intent of the requester's changes.
-6. Treat the patch as the requester's work: keep it unless the instructions
-   above say otherwise, and open the pull request against \`$branch\`.
-
-$fence diff
+1. Fetch and check out the handover branch:
+   \`git fetch origin $branch && git checkout -B $branch origin/$branch\`
+$verify_step
+3. If \`$base_branch\` has moved on, rebase onto \`origin/$base_branch\` (or merge) and resolve any conflicts while keeping the intent of the requester's changes.
+4. Treat the commits on \`$branch\` as the requester's work: keep them unless the instructions above say otherwise, push your updates to \`$branch\`, and open the pull request against \`$base_branch\`.
 EOF
-    cat "$patch"
-    printf '%s\n' "$fence"
   } >"$out"
 
   local total
-  total="$(file_bytes "$out")"
-  if [[ "$total" -gt "$WISH_TEXT_LIMIT" ]]; then
-    fail 32 too_large "the composed Wish is $total bytes, over FORGE's $WISH_TEXT_LIMIT byte limit" \
-      "$(jq -n --argjson b "$total" --arg p "$out" '{bytes: $b, body_path: $p}')"
-  fi
+  total="$(wc -c <"$out" | tr -d ' ')"
   jq -n --arg p "$out" --argjson b "$total" '{ok: true, body_path: $p, bytes: $b}'
 }
 
-# Find this skill's stashes as JSON: [{ref, sha, wish_id, message}].
+read_tracked_branches() {
+  local file
+  file="$(branches_file)"
+  if [[ -s "$file" ]] && jq -e 'type == "array"' "$file" >/dev/null 2>&1; then
+    cat "$file"
+  else
+    printf '[]\n'
+  fi
+}
+
+cmd_track() {
+  local wish_id="" branch="" created_branch="" base_branch="" head_sha=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --wish-id) require_value "$@"; wish_id="$2"; shift 2 ;;
+      --branch) require_value "$@"; branch="$2"; shift 2 ;;
+      --created-branch) require_value "$@"; created_branch="$2"; shift 2 ;;
+      --base-branch) require_value "$@"; base_branch="$2"; shift 2 ;;
+      --head-sha) require_value "$@"; head_sha="$2"; shift 2 ;;
+      *) usage_error "unknown track option: $1" ;;
+    esac
+  done
+  [[ "$wish_id" =~ ^w-[0-9a-fA-F]+$ ]] || usage_error "--wish-id must look like w-1a2b3c4d"
+  [[ -n "$branch" ]] || usage_error "--branch is required"
+  [[ "$created_branch" == "true" || "$created_branch" == "false" ]] || usage_error "--created-branch must be true or false"
+  need_tools
+  enter_repo
+
+  local cur_json updated file now
+  cur_json="$(read_tracked_branches)"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  updated="$(jq -c \
+    --arg repo "$REPO_ROOT" --arg wish "$wish_id" --arg branch "$branch" \
+    --argjson created "$created_branch" --arg base "${base_branch:-main}" \
+    --arg sha "$head_sha" --arg now "$now" '
+    map(select(.repo_root != $repo or .wish_id != $wish))
+    + [{repo_root: $repo, wish_id: $wish, branch: $branch, created_branch: $created,
+        base_branch: $base, head_sha: $sha, created_at: $now}]' <<<"$cur_json")"
+  file="$(branches_file)"
+  printf '%s\n' "$updated" >"$file"
+  jq -n --arg wish "$wish_id" --arg branch "$branch" --argjson created "$created_branch" \
+    '{ok: true, tracked: true, wish_id: $wish, branch: $branch, created_branch: $created}'
+}
+
+cmd_branches() {
+  [[ $# -eq 0 ]] || usage_error "branches takes no arguments"
+  need_tools
+  enter_repo
+  local cur_branch=""
+  cur_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  local all entries='[]' item branch exists is_cur
+  all="$(read_tracked_branches)"
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    branch="$(jq -r .branch <<<"$item")"
+    exists=false
+    ! git show-ref --verify --quiet "refs/heads/$branch" || exists=true
+    is_cur=false
+    [[ "$cur_branch" != "$branch" ]] || is_cur=true
+    entries="$(jq -c --argjson e "$item" --argjson ex "$exists" --argjson cur "$is_cur" \
+      '. + [$e + {exists_locally: $ex, is_current: $cur}]' <<<"$entries")"
+  done < <(jq -c --arg repo "$REPO_ROOT" '.[] | select(.repo_root == $repo)' <<<"$all")
+  jq -n --argjson b "$entries" '{ok: true, branches: $b}'
+}
+
+cmd_drop_branch() {
+  local wish_id=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --wish-id) require_value "$@"; wish_id="$2"; shift 2 ;;
+      *) usage_error "unknown drop-branch option: $1" ;;
+    esac
+  done
+  [[ "$wish_id" =~ ^w-[0-9a-fA-F]+$ ]] || usage_error "--wish-id must look like w-1a2b3c4d"
+  need_tools
+  enter_repo
+
+  local all matches count
+  all="$(read_tracked_branches)"
+  matches="$(jq -c --arg repo "$REPO_ROOT" --arg id "$wish_id" \
+    '[.[] | select(.repo_root == $repo and ((.wish_id | startswith($id)) or ($id | startswith(.wish_id))))]' <<<"$all")"
+  count="$(jq 'length' <<<"$matches")"
+  [[ "$count" -gt 0 ]] || fail 37 branch_not_found "no tracked handover branch for $wish_id"
+  [[ "$count" -eq 1 ]] || usage_error "$wish_id matches $count tracked branches; use a longer wish id"
+
+  local full_wish branch created_branch cur_branch deleted_local=false reason=""
+  full_wish="$(jq -r '.[0].wish_id' <<<"$matches")"
+  branch="$(jq -r '.[0].branch' <<<"$matches")"
+  created_branch="$(jq -r '.[0].created_branch' <<<"$matches")"
+  cur_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+
+  if [[ "$created_branch" != "true" ]]; then
+    reason="kept pre-existing feature branch '$branch'"
+  elif ! git show-ref --verify --quiet "refs/heads/$branch"; then
+    reason="local branch '$branch' was already gone"
+  elif [[ "$cur_branch" == "$branch" ]]; then
+    reason="local branch '$branch' is currently checked out; switch branches to delete it"
+  else
+    git branch -D "$branch" >/dev/null
+    deleted_local=true
+    reason="deleted local handover branch '$branch'"
+  fi
+
+  local updated file
+  updated="$(jq -c --arg repo "$REPO_ROOT" --arg wish "$full_wish" \
+    'map(select(.repo_root != $repo or .wish_id != $wish))' <<<"$all")"
+  file="$(branches_file)"
+  printf '%s\n' "$updated" >"$file"
+
+  jq -n --arg wish "$full_wish" --arg branch "$branch" --argjson deleted "$deleted_local" --arg reason "$reason" \
+    '{ok: true, wish_id: $wish, branch: $branch, deleted_local: $deleted, untracked: true, reason: $reason}'
+}
+
+# Legacy v1.0/v1.1 stash helpers, kept so upgrading users can still clean up
+# older stashes made before branch handover.
 list_stashes() {
   git stash list --format='%gd%x09%H%x09%gs' \
     | jq -R -s -c --arg tag "$STASH_TAG" '
@@ -430,39 +687,6 @@ list_stashes() {
           | select(.[2] | contains($tag))
           | {ref: .[0], sha: .[1], message: .[2],
              wish_id: ((.[2] | capture($tag + "(?<id>w-[0-9a-fA-F]+)") | .id) // null)})'
-}
-
-cmd_stash() {
-  local wish_id="" expect=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --wish-id) require_value "$@"; wish_id="$2"; shift 2 ;;
-      --expect-sha256) require_value "$@"; expect="$2"; shift 2 ;;
-      *) usage_error "unknown stash option: $1" ;;
-    esac
-  done
-  [[ "$wish_id" =~ ^w-[0-9a-fA-F]+$ ]] || usage_error "--wish-id must look like w-1a2b3c4d"
-  [[ -n "$expect" ]] || usage_error "--expect-sha256 is required"
-  need_tools
-  enter_repo
-
-  local tmpdir sha
-  tmpdir="$(mktemp -d)"
-  write_patch "$tmpdir/now.patch"
-  sha="$(sha256_file "$tmpdir/now.patch")"
-  rm -rf "$tmpdir"
-  if [[ "$sha" != "$expect" ]]; then
-    fail 36 changed_since_capture \
-      "the local changes differ from what the Wish received, so nothing was stashed. Stash or commit them yourself once you have checked the difference"
-  fi
-
-  local message="${STASH_TAG}${wish_id} sha256:${expect:0:12}"
-  git stash push --include-untracked --message "$message" >/dev/null
-  local stash_sha
-  stash_sha="$(git rev-parse 'stash@{0}')"
-  jq -n --arg sha "$stash_sha" --arg msg "$message" --arg wish "$wish_id" '
-    {ok: true, wish_id: $wish, stash_sha: $sha, message: $msg,
-     restore: "git stash apply \($sha)"}'
 }
 
 cmd_stashes() {
@@ -490,8 +714,6 @@ cmd_drop() {
   [[ "$count" -gt 0 ]] || fail 37 stash_not_found "no wish-it-away stash for $wish_id"
   [[ "$count" -eq 1 ]] || usage_error "$wish_id matches $count stashes; use a longer wish id"
 
-  # Stash refs shift whenever stashes are added or dropped, so drop by the ref
-  # found a moment ago only after checking it still names the same commit.
   local ref sha
   ref="$(jq -r '.[0].ref' <<<"$matches")"
   sha="$(jq -r '.[0].sha' <<<"$matches")"
@@ -504,9 +726,12 @@ main() {
   [[ $# -gt 0 ]] || { usage; exit 1; }
   local sub="$1"; shift
   case "$sub" in
-    capture) cmd_capture "$@" ;;
+    inspect) cmd_inspect "$@" ;;
+    push) cmd_push "$@" ;;
     compose) cmd_compose "$@" ;;
-    stash) cmd_stash "$@" ;;
+    track) cmd_track "$@" ;;
+    branches) cmd_branches "$@" ;;
+    drop-branch) cmd_drop_branch "$@" ;;
     stashes) cmd_stashes "$@" ;;
     drop) cmd_drop "$@" ;;
     -h|--help|help) usage ;;

@@ -10,7 +10,7 @@
 
 ## Starting point
 
-The local changes attached below are complete. Open a pull request with them as they are. Change the code only if needed to make failing checks pass, and note in the pull request what you changed and why.
+The local changes are already pushed to the handover branch referenced below and are complete. Open a pull request from that branch as they are. Change the code only if needed to make failing checks pass, and note in the pull request what you changed and why.
 
 ## Acceptance checks
 

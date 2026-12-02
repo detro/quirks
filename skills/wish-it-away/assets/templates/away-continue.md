@@ -6,7 +6,7 @@
 
 ## Starting point
 
-The local changes attached below are work in progress. Keep them and build on them to finish the work.
+The local changes are pushed to the handover branch referenced below and are work in progress. Keep them and build on them to finish the work.
 
 Done so far:
 

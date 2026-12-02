@@ -1,17 +1,17 @@
 ---
 name: wish-it-away
-description: Drives Snyk's FORGE software factory from a local agent. Use to "wish away" uncommitted changes into a Wish that opens or finishes a PR, or to create a Wish from a prompt. Also use to monitor Wishes and PRs, ask for Slack reviews, relay PR feedback to FORGE, find supported repos, or list, steer, answer, pause, and delete (terminate) Wishes.
+description: Drives Snyk's FORGE software factory from a local agent. Use to "wish away" local work (uncommitted changes or feature-branch commits) by pushing a handover branch and creating a Wish that opens or finishes a PR, or to create a Wish from a prompt. Also use to monitor Wishes and PRs, ask for Slack reviews, relay PR feedback to FORGE, find supported repos, or list, steer, answer, pause, and delete (terminate) Wishes.
 license: Apache-2.0
 metadata:
   author: Ivan De Marino (http://github.com/detro)
-  version: 1.1.0
+  version: 1.2.0
 ---
 
 # Wish It Away
 
 FORGE is Snyk's cloud software factory: a **Wish** describes a change for a cloud agent to run in the background, usually producing a pull request. This skill makes a local agent (Crush, Claude Code, Cursor, Codex, Gemini CLI, and others) the user's interface to FORGE instead of the FORGE UI.
 
-- **Wishing local work away**: sends the current repository's uncommitted changes as the starting point of a Wish. FORGE applies them and either opens the PR as is (when finished) or completes what is left (when partial). The user's request and conversation decide which; there is no mode to pick.
+- **Wishing local work away**: hands local code over through a **git branch** pushed to the remote, never by pasting a `.diff` into the FORGE prompt (FORGE chat is not designed for large diffs and risks truncating code or misreading stray tokens inside a patch). If you are already on a feature branch, any uncommitted changes are committed and pushed to that branch; if you are on the default branch (or detached `HEAD`), a new handover branch is created and pushed instead. All **context handover** (goal, what is done, what is left, constraints, acceptance checks) still travels in the FORGE Wish prompt and chat.
 - **Fresh Wishes**: sends a locally written prompt for new work starting from the remote repository.
 - **End-to-end follow-through**: because FORGE has no notifications, the agent monitors every Wish it creates and its PRs in a sub-agent or background job so the agent's own notifications reach the user on milestones. Every report carries a clickable table of Wish and PR links, green PRs trigger an offer to request review in the owning team's Slack channel, and reviewer comments are relayed back to FORGE.
 
@@ -20,13 +20,13 @@ Templates in `assets/templates/` (`feature`, `bug-fix`, `away-complete`, `away-c
 Three scripts run every operation so results do not depend on improvised commands:
 
 - `scripts/wish.sh` drives FORGE through `polaris-cli forge` (as the signed-in user) and runs `away`, `cleanup`, `template`, and `recap`.
-- `scripts/changeset.sh` runs local git work only (capture patch, build Wish body, stash, drop) and never contacts FORGE.
+- `scripts/changeset.sh` runs git handover work (inspect changes/commits, guard against secrets, create/commit/push the handover branch, compose the short branch-handover section, and track/clean up handover branches) and never contacts FORGE.
 - `scripts/review.sh` prepares review requests (repository clues, message text, remembered channel, offered-PR tracking) and never contacts Slack, GitHub, or FORGE; the agent posts with its own Slack tool.
 
-Use these scripts instead of calling `polaris-cli forge` directly or hand-writing diffs because:
+Use these scripts instead of calling `polaris-cli forge` directly or pasting diffs because:
 
 - **One output contract.** Every subcommand prints one JSON document on stdout (`watch` and `monitor` print JSON Lines). Failures are JSON too (`"ok": false`, `kind`, and often `hint`) with specific exit codes.
-- **Intact changesets.** Patches include untracked and binary files (as base85), are verified to apply to `HEAD`, and carry a SHA-256 that FORGE verifies before applying.
+- **Clean branch handover.** Code travels over git (no size cap, no truncation, binary-safe), secret-like files are rejected before any commit or push, the default branch is never committed to or pushed, and `git push` never uses `--force`.
 - **Safe retries.** Every write returns an idempotency key so retrying after a timeout never creates a duplicate Wish.
 
 Resolve `scripts/`, `assets/`, and `references/` relative to the directory containing this `SKILL.md`, and call scripts by absolute path.
@@ -45,14 +45,14 @@ Resolve `scripts/`, `assets/`, and `references/` relative to the directory conta
 
 - Running the local FORGE plugin (`/forge`) inside this session; this skill sends work to FORGE in the cloud.
 - Public repositories, or repositories outside the `snyk` GitHub org or `probely` GitLab group; FORGE refuses them (see Common Pitfalls).
-- Committing and pushing directly; this skill hands work to FORGE and never pushes.
+- Implementing and opening the PR entirely locally instead of delegating to FORGE.
 
 ## Inputs
 
 | Input | Required | Description |
 |-------|----------|-------------|
 | The user's request | Always | What FORGE should do: open the PR as is, finish local work, or run a fresh prompt from chat or a file. |
-| Local changes | For wishing away | Staged, unstaged, and untracked changes on top of a `HEAD` commit present on the remote (ignored files excluded). |
+| Local work | For wishing away | Uncommitted changes (staged, unstaged, untracked; ignored files excluded) and/or local commits ahead of the base branch. |
 | Repositories | For a fresh Wish | `owner/name`, all on one code host. Wishing away reads the current repository's remote. |
 | Wish type | For any new Wish | `bug_fix` for fixing broken behaviour; `feature` for everything else (new behaviour, refactors, chores, docs). |
 | Wish id | After creation | `w-` plus at least 7 hex characters, from `away`, `create`, or `list`. |
@@ -64,8 +64,8 @@ Resolve `scripts/`, `assets/`, and `references/` relative to the directory conta
 | Code | `kind` | Meaning and what to do |
 |------|--------|------------------------|
 | 0 | | Success. For `watch`: every Wish reached a stop state. |
-| 1 | `usage` | Bad arguments. Fix the call; do not retry unchanged. |
-| 2 | `missing_dependency` | `jq`, `git`, `iconv`, a SHA-256 tool, or `polaris-cli` is missing (`advice` has the `polaris-cli` link), or `monitor --pr-source gh|glab` lacked that CLI. See Step 1. |
+| 1 | `usage` | Bad arguments (or invalid/default branch name). Fix the call; do not retry unchanged. |
+| 2 | `missing_dependency` | `jq`, `git`, or `polaris-cli` is missing (`advice` has the `polaris-cli` link), or `monitor --pr-source gh|glab` lacked that CLI. See Step 1. |
 | 3 | `forge_error` | Other FORGE error. Report `error` to the user. |
 | 4 | `ambiguous_id` | The id prefix matches multiple Wishes. Use a longer id. |
 | 5 | `not_found` | No such Wish. Check the id with `list`. |
@@ -76,14 +76,11 @@ Resolve `scripts/`, `assets/`, and `references/` relative to the directory conta
 | 20 | | `watch` or `monitor` timed out while still following. Run it again. |
 | 22 | | `monitor --once` reported milestones and the Wish still needs following. Start the next round. |
 | 23 | `already_monitored` | Another monitor already follows that Wish. Nothing to do. |
-| 30 | `no_changes` | Nothing uncommitted to wish away. Use a fresh Wish (Step 6) if the request still makes sense. |
-| 31 | `base_not_on_remote` | `HEAD` has commits the remote lacks. See Step 5. |
-| 32 | `too_large` | Changeset exceeds FORGE's Wish limit (about 1 MiB). See Step 5. |
-| 33 | `sensitive_files` | Files that look like secrets are in the changeset. See Step 5. |
+| 30 | `no_changes` | No uncommitted changes or commits ahead of the base branch. Use a fresh Wish (Step 6) if the request still makes sense. |
+| 33 | `sensitive_files` | Files that look like secrets are in the changeset. Refuses to commit or push them. See Step 5. |
 | 34 | `not_a_repo` | Not inside a git work tree, or the repository has no commits. |
-| 36 | `changed_since_capture` | Work changed between capture and stash. The Wish exists; nothing was stashed. |
-| 37 | `stash_not_found` | No stash made by this skill for that Wish. |
-| 38 | `patch_check_failed` | Captured patch failed self-verification. Report it; do not work around it. |
+| 35 | `push_failed` | `git commit` or `git push` failed (network, auth, or diverged remote branch). Report `error`; never force-push. See Step 5. |
+| 37 | `branch_not_found` / `stash_not_found` | No tracked handover branch (or legacy stash) for that Wish. |
 
 ## Workflow
 
@@ -93,10 +90,10 @@ Resolve `scripts/`, `assets/`, and `references/` relative to the directory conta
 <skill-dir>/scripts/wish.sh preflight
 ```
 
-Pass `-C <repo-dir>` when working outside the current directory. Run `preflight` once per task and again after any exit 10. If working in a repository where `changeset.sh stashes` lists stashes, also run `cleanup` (Step 11) now so merged work does not pile up.
+Pass `-C <repo-dir>` when working outside the current directory. Run `preflight` once per task and again after any exit 10. If working in a repository where `changeset.sh branches` (or legacy `changeset.sh stashes`) lists entries, also run `cleanup` (Step 11) now so merged handover branches do not pile up.
 
 - **Exit 0**: signed in; note `user.email` so you can tell the user which account acts. Inspect `advice`: each entry names a tool that is `not_installed` (with `install_url`) or `not_signed_in` (with `sign_in_command`), what that costs (`effect`), and whether it is `relevant` for this repository's `origin` (`code_host`). Report every `relevant` entry once in plain words with its link or command (for example: "`glab` is not installed, so I can't see reviewer comments on your merge request or pass them to FORGE; get it at https://gitlab.com/gitlab-org/cli"). Mention non-relevant entries only if asked, and continue because `gh` and `glab` are optional.
-- **Exit 2**: a required dependency is missing; stop until installed. When `advice` is present, `polaris-cli` is missing: share its `install_url` (`https://github.com/snyk/polaris-cli`: `go install github.com/snyk/polaris-cli@latest`, or a release binary) along with any other `advice` entries, or set `WISH_IT_AWAY_POLARIS_CLI` if it is outside `PATH`. For `jq`, `git`, `iconv`, or SHA-256 tools, report `error`.
+- **Exit 2**: a required dependency is missing; stop until installed. When `advice` is present, `polaris-cli` is missing: share its `install_url` (`https://github.com/snyk/polaris-cli`: `go install github.com/snyk/polaris-cli@latest`, or a release binary) along with any other `advice` entries, or set `WISH_IT_AWAY_POLARIS_CLI` if it is outside `PATH`. For `jq` or `git`, report `error`.
 - **Exit 10**: go to Step 2 (`advice` is included here too).
 - **Exit 6**: ask the user to authenticate Zscaler Private Access (the ZPA tile must say *Authenticated*), then rerun.
 
@@ -126,14 +123,14 @@ The request and working tree determine the Wish kind and template (Step 4):
 | No local work; prompt asks to fix broken behaviour | Fresh Wish | `bug-fix` | `create` (Step 6) |
 | No local work; prompt is already complete and the user wants it sent as written | Fresh Wish, verbatim | none | `create` (Step 6) |
 
-- **Wish away** when the user refers to "this", "my changes", "the work so far", or "wish it away", and `git status --short` shows changes.
-- **Fresh Wish** when the user brings a prompt for new work; `create` ignores a dirty working tree so uncommitted edits stay out of it.
-- **Unrelated local changes**: because `away` captures every uncommitted change, ask whether to include them or send a fresh Wish.
+- **Wish away** when the user refers to "this", "my changes", "this branch", "the work so far", or "wish it away", and the repository has uncommitted changes or local commits ahead of the default branch.
+- **Fresh Wish** when the user brings a prompt for new work; `create` ignores local git state so uncommitted edits stay out of it.
+- **Unrelated local changes**: because `away` commits all uncommitted changes onto the handover branch, check `git status --short` and ask first whether to include them or send a fresh Wish.
 - **Verbatim** when the user asks to send their prompt "as is", or provides a prompt that already states goal, scope, and verification. Send it unchanged rather than overwriting their judgement, and only flag anything FORGE cannot use (such as links its agents cannot open).
 
 ### Step 4: Write the instruction
 
-FORGE agents cannot see this conversation or the user's machine, so a vague Wish wastes a cloud run and stalls on questions. Start from the matching template:
+FORGE agents cannot see this conversation or the user's machine, so a vague Wish wastes a cloud run and stalls on questions. **Code** travels on the handover branch, while **context** (why, what is done, what is left, constraints, acceptance checks) travels in this instruction. Start from the matching template:
 
 ```bash
 <skill-dir>/scripts/wish.sh template list          # names, when to use each, Wish type
@@ -149,33 +146,34 @@ Edit the file at `path`:
 5. Inline content from external pages the agent must read. Links in a Wish are plain text: FORGE agents can read Jira, Confluence, Linear, public Slack channels, Datadog, and the Wish's repositories, but not arbitrary URLs.
 6. Ask the user only when an open decision changes scope or outcome; otherwise choose sensibly and record the choice in the instruction.
 
-For a verbatim Wish, skip templates and pass the user's file directly or save their prompt unchanged to a temporary file (files avoid shell-quoting issues with newlines and backticks). Never paste a diff into an instruction: `away` appends the patch and verification steps.
+For a verbatim Wish, skip templates and pass the user's file directly or save their prompt unchanged to a temporary file (files avoid shell-quoting issues with newlines and backticks). Never paste a diff into an instruction: `away` pushes a handover branch and appends the branch name, base branch, and commit SHA.
 
 ### Step 5: Wish local work away
 
 ```bash
 <skill-dir>/scripts/wish.sh away --type feature|bug_fix --file <filled-template-path> \
-  [-C <repo-dir>] [--repo owner/name] [--repo-type gitlab]
+  [-C <repo-dir>] [--repo owner/name] [--repo-type gitlab] \
+  [--branch <name>] [--commit-message <msg>] [--stay-on-branch]
 ```
 
 Set `--type` from what the changes do (`bug_fix` or `feature`). Do not ask confirmation first; the user already asked for the Wish. `away` runs in `$PWD` (or `-C`) and:
 
-1. **Captures** every uncommitted change against `HEAD` without touching the index or worktree, refusing if empty, unpushed, oversized, or secret-like.
-2. **Builds** the Wish body from your instruction plus repository, base commit and branch, apply steps, and the SHA-256-checked patch.
-3. **Creates** the Wish after verifying FORGE can work in the remote repository.
-4. **Stashes** local changes (`git stash --include-untracked`) tagged with the Wish id so the user does not edit the same work in two places; the stash stays recoverable until merge (Step 11).
+1. **Inspects** uncommitted changes and local commits ahead of the base branch without touching the index or worktree, refusing if empty or if secret-like files are present.
+2. **Verifies** FORGE auth and repo support before touching git, so an expired session or unsupported repo never creates a branch or pushes anything.
+3. **Pushes a handover branch**:
+   - Already on a non-default feature branch: commits any uncommitted changes onto it (using `--no-verify` so WIP lint/test hooks do not block partial handovers) and pushes that branch (`git push -u`, never `--force`).
+   - On the default branch or detached `HEAD`: creates a new `wish/<slug>-<hex>` branch (or `--branch <name>`), commits any uncommitted changes onto it, pushes it, and returns the working tree to the default branch when it started from a clean base tip (pass `--stay-on-branch` to remain on the new branch).
+4. **Builds and creates** the Wish with your instruction plus a short `Starting branch` section naming the branch, base branch, and head commit SHA (no inline diff), then tracks the branch for cleanup once every PR merges (Step 11).
 
-Use `--dry-run` to build without creating (`body_path` holds the file) when the user wants to preview it, or `--keep-local` to skip stashing. On success, report `table` (`short_id` linked to `short_url`), the sent files (`changeset.files`) with base commit and branch, and the stash status with `local.restore` (or the reason in `local` if not stashed), then start monitoring (Step 7).
+Use `--dry-run` to inspect and build the Wish body without creating a branch, committing, pushing, or calling FORGE (`body_path` holds the preview). On success, report `table` (`short_id` linked to `short_url`), the handover branch (`handover.branch` and `handover.head_sha`), base branch, changed files (`handover.files`), and whether the workspace returned to `handover.returned_to_branch` (with `handover.restore` to check out the branch again), then start monitoring (Step 7).
 
-On `auth`, `unfilled_template`, or `no_changes`, nothing was created or stashed (see Exit codes). Handle other `kind` values:
+On `auth`, `unfilled_template`, or `no_changes`, nothing was modified or pushed (see Exit codes). Handle other `kind` values:
 
 | `kind` | What to do |
 |--------|------------|
-| `base_not_on_remote` | Local commits are missing on the remote. Run `git fetch` first in case tracking refs are stale, then retry. If it still fails, ask the user whether to push or run `git reset --soft <upstream>`. Never push or reset without explicit go-ahead. |
-| `sensitive_files` | Show `sensitive_files` and ask, because Wish text is stored in FORGE and its ticket. Prefer `.gitignore`; pass `--include-sensitive` only when the user confirms they are not secrets. |
-| `too_large` | Usually generated or binary files. Suggest ignoring them or splitting the work. |
-| `network`, `forge_error` with `idempotency_key` | The Wish may already exist and nothing was stashed. Retry with the same arguments plus `--idempotency-key <key>`. |
-| `local.kind` is `changed_since_capture` | The Wish was created, but local files changed during the run so nothing was stashed. Tell the user and let them decide what to do with the local edits. |
+| `sensitive_files` | Show `sensitive_files` and ask, because committing and pushing secrets leaks them to the remote repository. Prefer `.gitignore`; pass `--include-sensitive` only when the user confirms they are not secrets. |
+| `push_failed` | Show the git error. If the remote branch has diverged, ask the user whether to pull/rebase or use a new `--branch <name>`. Never force-push. |
+| `network`, `forge_error` with `idempotency_key` | The handover branch is already pushed (`handover.branch`), and the Wish may already exist. Retry `away` with `--idempotency-key <key>` and `--branch <handover.branch>`. |
 
 ### Step 6: Create a fresh Wish
 
@@ -214,7 +212,7 @@ By default (`--pr-source auto`), PR status comes from `gh` (GitHub) or `glab` (G
 | `pr_changes_requested` / `pr_feedback` | A reviewer requested changes or commented (`feedback`; requires `gh` or `glab`). Relay to FORGE (Step 8). |
 | `pr_approved` | A reviewer approved (`approved_by`; requires `gh` or `glab`). Nothing for FORGE to do; ready for the user to merge when green. |
 | `pr_merged` / `pr_closed` | The PR merged, or closed without merging. |
-| `stash_dropped` | All PRs merged, so the `away` stash was dropped (Step 11). |
+| `branch_cleaned` / `stash_dropped` | All PRs merged, so the local handover branch `away` created (or a legacy stash) was cleaned up (Step 11). |
 | `final` | Monitoring finished (exit 0). |
 | `auth_required` | The FORGE session expired (about hourly; exit 10). Ask the user to sign in (Step 2), then restart the monitor. |
 
@@ -292,32 +290,32 @@ On `pr_ready_for_review`, offer to ask the owning team for review in Slack so th
 <skill-dir>/scripts/wish.sh terminate <wish-id>   # stop the run for good
 ```
 
-FORGE has no delete: **map "delete" to `terminate`**. Termination is irreversible (the run cannot resume, though the Wish, ticket, and PRs remain). Confirm first (using your agent's question tool when available) unless the user already named that specific Wish to delete, terminate, or kill; never terminate inferred targets like "the old ones". If a terminated Wish came from `away`, remind the user its stash remains restorable (Step 11). Use `metrics <wish-id>` for cost and token usage.
+FORGE has no delete: **map "delete" to `terminate`**. Termination is irreversible (the run cannot resume, though the Wish, ticket, and PRs remain). Confirm first (using your agent's question tool when available) unless the user already named that specific Wish to delete, terminate, or kill; never terminate inferred targets like "the old ones". If a terminated Wish came from `away`, remind the user its handover branch still holds the pushed work (`git checkout <branch>`, Step 11). Use `metrics <wish-id>` for cost and token usage.
 
 ### Step 11: Clean up after merge
 
 ```bash
-<skill-dir>/scripts/wish.sh cleanup [-C <repo-dir>] [--wish <wish-id>] [--dry-run]
+<skill-dir>/scripts/wish.sh cleanup [-C <repo-dir>] [--wish <wish-id>] [--pr-source auto|gh|glab|forge] [--dry-run]
 ```
 
-`cleanup` drops `away` stashes in the repository only when all PRs of that Wish are merged, reporting kept stashes and reasons in `kept`. If a Wish ended without a PR (terminated or cancelled), the stash may be the sole copy of the work: share the restore command from `reason` and let the user decide. `monitor` runs `cleanup` automatically once all PRs merge (`stash_dropped`); also run it when checking Wishes or starting work in a repo where `changeset.sh stashes` is non-empty.
+`cleanup` checks live PR status (via `gh`/`glab` when available, falling back to FORGE) and deletes local handover branches that `away` created (plus any legacy v1.0/v1.1 stashes) only when all PRs of that Wish are merged. Pre-existing feature branches, checked-out branches, and unmerged work are kept and reported in `branches_kept` / `kept`. If a Wish ended without a PR (terminated or cancelled), share the `git checkout <branch>` command from `reason` and let the user decide. `monitor` runs `cleanup` automatically once all PRs merge (`branch_cleaned` / `stash_dropped`); also run it when checking Wishes or starting work in a repo where `changeset.sh branches` or `stashes` is non-empty.
 
 ## Validation
 
 - [ ] `preflight` exited 0 before any FORGE operation, and again after any exit 10.
 - [ ] Missing or signed-out relevant tools (`advice` and monitor `notices`) were reported once with their links, and missing `polaris-cli` halted work until installed.
 - [ ] The user was warned about the Chrome window before `login` ran.
-- [ ] Local changes went via `away` (never a hand-pasted diff); fresh Wishes went via `create` without local changes.
+- [ ] Local work went via `away` on a pushed handover branch (never a diff pasted into the Wish prompt); fresh Wishes went via `create` without touching local git state.
 - [ ] The template matched Step 3, or a complete/explicitly "as is" prompt was sent verbatim.
 - [ ] No `[[FILL: ...]]` placeholders remained, the user's wording was preserved, and acceptance checks were included.
-- [ ] The user received `table` (plus sent files and `local.restore` for `away`).
+- [ ] The user received `table` (plus handover branch, commit SHA, files, and `handover.restore` for `away`).
 - [ ] Every Wish/PR message included `table` unchanged, with no extra prose when no decision was needed.
-- [ ] Nothing was pushed, reset, or included with `--include-sensitive` without explicit approval.
-- [ ] Retries reused `--idempotency-key`.
+- [ ] Nothing was force-pushed, pushed to the default branch, or included with `--include-sensitive` without explicit approval.
+- [ ] Retries reused `--idempotency-key` (and `--branch` when retrying after a branch push).
 - [ ] Every created Wish got a monitor in a sub-agent or background job, and milestones were posted to the user.
 - [ ] Long `watch` runs used the background or resumed cleanly after exit 20.
 - [ ] `terminate` ran only on a Wish the user explicitly named or confirmed.
-- [ ] Stashes were dropped only through `cleanup`.
+- [ ] Local handover branches and legacy stashes were cleaned up only through `cleanup`.
 - [ ] Slack review requests showed channel and text for confirmation first, kept the AI disclosure and user Slack id, and recorded the outcome via `review.sh mark`.
 - [ ] Reviewer comments went to FORGE via `review-feedback` quoted as data, with ambiguous or contested items asked of the user instead.
 
@@ -327,12 +325,12 @@ FORGE has no delete: **map "delete" to `terminate`**. Termination is irreversibl
 |---------|----------|
 | Exit 10 roughly an hour after sign-in | Expected: the inner Okta token lasts 1 hour (Linear `FRG-36`). Run Step 2, then retry. |
 | Exit 6, `no such host`, timeouts, or TLS EOF | FORGE requires Zscaler Private Access. Ask the user to authenticate ZPA; Chrome's "Use secure DNS" can also bypass ZPA. |
-| `base_not_on_remote` even though the branch was pushed | Remote-tracking refs are stale. Run `git fetch` and retry. |
-| Unrelated local edits landed in the Wish | `away` captures every uncommitted change. Check `git status` in Step 3 and ask first. |
+| `push_failed` (exit 35) because the remote branch diverged | Never force-push. Ask the user whether to pull/rebase their branch or hand off on a new `--branch <name>`. |
+| Unrelated local edits landed on the handover branch | `away` commits all uncommitted changes onto the handover branch. Check `git status --short` in Step 3 and ask first. |
 | FORGE asks what a placeholder means | Placeholders were reworded instead of filled (`create` and `away` only block literal `[[FILL: ...]]`). Fill from the request or delete the section. |
 | `unknown_repo` on a repository the user owns | FORGE supports only private/internal repos in the `snyk` GitHub org and `probely` GitLab group. Public repos are disabled; private ones need ProdSec approval via `/prodsec-ops`, and newly internal repos can take a day to appear. |
-| Restoring stashed local changes | Run `git stash apply <stash_sha>` from `local.restore` (or `changeset.sh stashes`). `apply` keeps the stash so `cleanup` can still drop it after merge. |
-| Duplicate Wish after retrying a failed write | Always pass `--idempotency-key` from the failure output when retrying `away`, `create`, or `reply`. |
+| Getting back to handed-over local work | Run `git checkout <branch>` from `handover.restore` (or `changeset.sh branches`). Pull first if FORGE already pushed commits to that branch. |
+| Duplicate Wish after retrying a failed write | Always pass `--idempotency-key` from the failure output when retrying `away` (plus `--branch <handover.branch>`), `create`, or `reply`. |
 | Foreground `watch` killed by command timeout | Run in the background with `--timeout 0`, or keep `--timeout` below the agent's limit and rerun on exit 20. |
 | Notifications stop after about an hour | The FORGE session expired and `monitor` exited 10 (tell the user). Sign in (Step 2) and restart `monitor`; saved state prevents duplicate milestones. |
 | No alert reaches the user while they look away | Alerts come from the local agent. Check agent notification settings (e.g. Crush `notifications`) and OS permissions, and ensure every milestone posts a user message. |
