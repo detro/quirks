@@ -28,8 +28,7 @@
 #                 tab already begins with that project name (ignoring case and
 #                 separators).
 #   (none)        Set the fallback project placeholder without reading stdin
-#                 (safe to call at crushrc load time; preserves existing labels
-#                 for the same project).
+#                 (preserves existing labels for the same project).
 #
 # Candidate sources (local files only; no network calls):
 #   readme-prefix  Short prefix in "# TFZK: Terraform provider for ZooKeeper".

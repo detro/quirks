@@ -3,9 +3,9 @@
 Labels the Rex tab (`window`) that holds Crush's pane (`$REX_BLOCK`) with a short project name and an optional **1-to-4-word** active task: `<Project>` at idle, and `<Project> · <Task>` during work.
 
 - **Script:** `scripts/tab-name.sh`
-- **Startup + Hook:** `scripts/crushrc.sh` runs `tab-name.sh` at load time for immediate project naming on launch, and registers `SessionStart` (`crush-rex-tab-name`) for new sessions within the same Crush process
+- **Startup + Hook:** `scripts/crushrc.sh` sets an initial tab label from the foreground process's directory basename at config load, and registers `SessionStart` (`crush-rex-tab-name`) to run `tab-name.sh --hook` when a session starts
 - **Startup prompt:** `assets/startup-rules.md` (injected by `scripts/crushrc.sh`) drives turn-1 and task-pivot updates even when `SKILL.md` is unloaded
-- **Rex CLI used:** `rex whoami --json`, `rex window inspect --json`, `rex window rename`
+- **Rex CLI used:** `rex whoami --json`, `rex block call process`, `rex window inspect --json`, `rex window rename`
 
 ## When to Use
 
@@ -84,10 +84,10 @@ If the user asks for an exact custom tab label that intentionally omits the `Pro
 
 ## Startup and Hook Behavior
 
-- Crush fires `SessionStart` lazily on the first user prompt, not when the TUI launches. `scripts/crushrc.sh` therefore runs `tab-name.sh` directly at config load (only after verifying Rex responds) so the tab switches from `shell` or `crush` to `<Project>` immediately on launch, with no `<Task>` section yet.
-- On fresh sessions (`source != "resume"`), `SessionStart` runs `tab-name.sh --hook`, covering new sessions started later inside the same Crush process (for example via `/new`).
+- Crush evaluates `crushrc` from its config directory (`~/.config/crush`) without `CRUSH_CWD`, and fires `SessionStart` lazily on the first user prompt. `scripts/crushrc.sh` therefore inspects the foreground process's working directory (`rex block call -b "$REX_BLOCK" process`) at config load and sets the initial tab label to that directory's basename, replacing `shell` or `crush` immediately on launch.
+- On fresh sessions (`source != "resume"`), `SessionStart` runs `tab-name.sh --hook` with `CRUSH_CWD` set, deriving the canonical project name (`README`, GitHub org, manifests, or git root) for the first prompt and any `/new` sessions inside the same Crush process.
 - On resumed sessions (`source == "resume"`), `--hook` exits `0` without touching the tab so the existing `<Project> · <Task>` label stays intact.
-- Placeholder runs (both `crushrc.sh` startup and `--hook`) never overwrite a tab whose project prefix already matches `<Project>` (ignoring case and punctuation/separators such as `-` or `_` vs spaces).
+- Both the `crushrc.sh` startup rename and `tab-name.sh --hook` preserve an existing tab whose project prefix already matches (ignoring case and punctuation/separators such as `-` or `_` vs spaces).
 
 ## Validation
 

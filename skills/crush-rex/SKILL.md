@@ -4,7 +4,7 @@ description: Integrates Crush with the Rex terminal multiplexer when REX_BLOCK i
 license: Apache-2.0
 metadata:
   author: Ivan De Marino (http://github.com/detro)
-  version: 1.0.1
+  version: 1.0.2
 ---
 
 # Crush and Rex Integration (`crush-rex`)
