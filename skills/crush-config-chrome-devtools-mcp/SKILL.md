@@ -50,7 +50,6 @@ The variables go in both the `mcp add` entry and as `export` lines in `crushrc`.
 - The user wants the agent to use their own, logged-in Chrome. This skill will not do that (see the Isolation Rule).
 - Configuring chrome-devtools-mcp for another agent (Claude Code, Gemini CLI, Cursor). Follow the upstream [client configuration guide](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/client-configurations.md).
 - General Crush config work, such as providers, models or hooks. Use the built-in `crush-config` skill.
-- MCP OAuth or token problems with other servers. Use `crush-mcp-doctor`.
 
 ## Inputs
 
