@@ -12,11 +12,14 @@
 #   1. Generates Rex startup context (`rex __internal session-start
 #      --feature-session-naming=false`) combined with `assets/startup-rules.md`
 #      into a per-pane temp file, and registers it with `option global-context-path`.
-#   2. Registers `crush-rex-tab-name` on SessionStart so new sessions replace
-#      generic `shell` or `crush` tab titles immediately with a project name.
-#   3. Registers `crush-rex-subagent-track` on PostToolUse (`^agent_dispatch$`)
+#   2. Runs `tab-name.sh` immediately at config load so the Rex tab shows the
+#      project name as soon as Crush launches (before the first user prompt,
+#      since Crush fires `SessionStart` lazily on the first prompt).
+#   3. Registers `crush-rex-tab-name` on SessionStart for subsequent sessions
+#      started within the same Crush process.
+#   4. Registers `crush-rex-subagent-track` on PostToolUse (`^agent_dispatch$`)
 #      so native Crush sub-agents can be opened on demand via `subagent-peek.sh`.
-#   4. Registers `crush-rex-cleanup` on SessionEnd to remove per-pane temp state.
+#   5. Registers `crush-rex-cleanup` on SessionEnd to remove per-pane temp state.
 #
 # Safe outside Rex: when REX_BLOCK is unset, `rex` is missing, or
 # CRUSH_REX_DISABLED=1 is set, this file exits cleanly and registers nothing.
@@ -43,6 +46,7 @@ if [[ -z "${CRUSH_REX_DISABLED:-}" || "${CRUSH_REX_DISABLED}" == "0" ]] &&
           "$_crush_rex_dir/assets/startup-rules.md" >>"$_crush_rex_ctx"
       fi
       option global-context-path "$_crush_rex_ctx"
+      "$_crush_rex_dir/scripts/tab-name.sh" </dev/null >/dev/null 2>&1 || true
     else
       rm -f "$_crush_rex_ctx"
     fi

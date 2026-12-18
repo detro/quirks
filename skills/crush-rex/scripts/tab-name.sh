@@ -16,17 +16,20 @@
 #                 (*) the script's fallback pick. Does not talk to Rex.
 #   --print       Print the script's uncased fallback pick. Does not talk to Rex.
 #   --project P   Set the tab to "P" (when --task is omitted) or "P · TASK".
-#                 TASK is enforced in code to be 1 or 2 words maximum. Records P
+#                 TASK is enforced in code to be 1 to 4 words maximum. Records P
 #                 in a per-pane temp file so later --task updates can omit --project.
-#   --task TASK   Update the active 1-2 word task using the stored project name
+#   --task TASK   Update the active 1-4 word task using the stored project name
 #                 (or the fallback project name when none was stored yet).
 #   --name LABEL  Set the tab to the exact literal LABEL (for explicit user
 #                 requests that intentionally bypass the "Project · Task" format).
 #   --hook        For the SessionStart hook. Reads hook JSON on stdin and skips
 #                 when `.source == "resume"` so resumed tabs keep their dynamic
 #                 label. On fresh sessions, sets the fallback pick unless the
-#                 tab already begins with that project name in any casing.
-#   (none)        Set the fallback project placeholder without reading stdin.
+#                 tab already begins with that project name (ignoring case and
+#                 separators).
+#   (none)        Set the fallback project placeholder without reading stdin
+#                 (safe to call at crushrc load time; preserves existing labels
+#                 for the same project).
 #
 # Candidate sources (local files only; no network calls):
 #   readme-prefix  Short prefix in "# TFZK: Terraform provider for ZooKeeper".
@@ -40,7 +43,7 @@
 # Exit codes:
 #   0  Tab renamed, left unchanged, or no-op (outside Rex / resumed session).
 #   1  Rex failed to rename the tab, or no project name could be derived.
-#   2  Invalid arguments (e.g. --task over 2 words), or missing `jq`.
+#   2  Invalid arguments (e.g. --task over 4 words), or missing `jq`.
 
 set -euo pipefail
 
@@ -92,7 +95,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --task)
       if [[ $# -lt 2 || -z "${2//[[:space:]]/}" ]]; then
-        echo "tab-name: --task requires a non-empty 1-2 word value" >&2
+        echo "tab-name: --task requires a non-empty 1-4 word value" >&2
         exit 2
       fi
       task_arg="$2"
@@ -151,15 +154,15 @@ squash() {
   lower "$1" | tr -cd 'a-z0-9'
 }
 
-# Validate --task word count early (1 or 2 words maximum).
+# Validate --task word count early (1 to 4 words maximum).
 if [[ "$has_task" == true ]]; then
   task_arg=$(collapse_space "$task_arg")
   # Strip accidental leading separator characters if passed.
   task_arg=$(printf '%s' "$task_arg" | sed -E 's/^[·:/-]+[[:space:]]*//')
   read -r -a task_words <<<"$task_arg"
   word_count=${#task_words[@]}
-  if ((word_count < 1 || word_count > 2)); then
-    echo "tab-name: --task must be 1 or 2 words maximum (got $word_count: '$task_arg')" >&2
+  if ((word_count < 1 || word_count > 4)); then
+    echo "tab-name: --task must be 1 to 4 words maximum (got $word_count: '$task_arg')" >&2
     exit 2
   fi
 fi
@@ -463,12 +466,11 @@ if [[ -z "$session" || -z "$window" ]]; then
 fi
 
 # Placeholder mode (hook / no flags) never overwrites a cased or task-suffixed
-# label that already begins with the same project name.
+# label whose project portion already matches the derived project name.
 if [[ -z "$explicit_name" && "$structured_mode" == false ]]; then
   current=$(rex_tab_label "$window" "$session")
-  cur_lc=$(lower "$current")
-  pick_lc=$(lower "$final_label")
-  if [[ "$cur_lc" == "$pick_lc" || "$cur_lc" == "${pick_lc}${separator}"* ]]; then
+  cur_project="${current%%"${separator}"*}"
+  if [[ -n "$cur_project" && "$(squash "$cur_project")" == "$(squash "$final_label")" ]]; then
     printf '%s\n' "$current"
     exit 0
   fi

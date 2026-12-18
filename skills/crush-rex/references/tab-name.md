@@ -1,9 +1,9 @@
 # Feature: Dynamic Tab Naming (`tab-name`)
 
-Labels the Rex tab (`window`) that holds Crush's pane (`$REX_BLOCK`) with a short project name and an optional **1-to-2-word** active task: `<Project>` at idle, and `<Project> · <Task>` during work.
+Labels the Rex tab (`window`) that holds Crush's pane (`$REX_BLOCK`) with a short project name and an optional **1-to-4-word** active task: `<Project>` at idle, and `<Project> · <Task>` during work.
 
 - **Script:** `scripts/tab-name.sh`
-- **Hook:** `SessionStart` (`crush-rex-tab-name`) sets a fast project placeholder on fresh sessions
+- **Startup + Hook:** `scripts/crushrc.sh` runs `tab-name.sh` at load time for immediate project naming on launch, and registers `SessionStart` (`crush-rex-tab-name`) for new sessions within the same Crush process
 - **Startup prompt:** `assets/startup-rules.md` (injected by `scripts/crushrc.sh`) drives turn-1 and task-pivot updates even when `SKILL.md` is unloaded
 - **Rex CLI used:** `rex whoami --json`, `rex window inspect --json`, `rex window rename`
 
@@ -64,13 +64,13 @@ Why the agent cases `<Project>` instead of the script: distinguishing an acronym
   ```bash
   scripts/tab-name.sh --project "Quirks"
   ```
-- **Active task known:** Set `<Project>` plus a **1-or-2-word** capitalized task summary:
+- **Active task known:** Set `<Project>` plus a **1-to-4-word** capitalized task summary:
   ```bash
   scripts/tab-name.sh --project "Quirks" --task "Crush Rex"
   ```
   Result in the Rex tab bar: `Quirks · Crush Rex`.
 
-`tab-name.sh` enforces the 1–2 word limit in code and exits `2` if `--task` exceeds two words. Keeping `<Task>` to at most two words prevents tab bar truncation when several tabs sit side by side.
+`tab-name.sh` enforces the 1-4 word limit in code and exits `2` if `--task` exceeds four words. Keeping `<Task>` to at most four words prevents tab bar truncation when several tabs sit side by side.
 
 ### Step 4: Update dynamically on task pivots
 
@@ -82,16 +82,17 @@ scripts/tab-name.sh --task "Docs Cleanup"
 
 If the user asks for an exact custom tab label that intentionally omits the `Project · Task` structure, pass `--name "<Exact Label>"`.
 
-## Hook Behavior
+## Startup and Hook Behavior
 
-- On fresh sessions (`source != "resume"`), `SessionStart` runs `tab-name.sh --hook`, which replaces Rex's default `crush` or `shell` title with the raw project candidate right away.
+- Crush fires `SessionStart` lazily on the first user prompt, not when the TUI launches. `scripts/crushrc.sh` therefore runs `tab-name.sh` directly at config load (only after verifying Rex responds) so the tab switches from `shell` or `crush` to `<Project>` immediately on launch, with no `<Task>` section yet.
+- On fresh sessions (`source != "resume"`), `SessionStart` runs `tab-name.sh --hook`, covering new sessions started later inside the same Crush process (for example via `/new`).
 - On resumed sessions (`source == "resume"`), `--hook` exits `0` without touching the tab so the existing `<Project> · <Task>` label stays intact.
-- Placeholder runs never overwrite a tab whose current label already matches `<Project>` or begins with `<Project> · ` (case-insensitive).
+- Placeholder runs (both `crushrc.sh` startup and `--hook`) never overwrite a tab whose project prefix already matches `<Project>` (ignoring case and punctuation/separators such as `-` or `_` vs spaces).
 
 ## Validation
 
 - [ ] `scripts/tab-name.sh --candidates` ran before picking `<Project>`.
-- [ ] `<Task>` has 1 or 2 words maximum (`--task` exits `0`).
+- [ ] `<Task>` has 1 to 4 words maximum (`--task` exits `0`).
 - [ ] `rex window inspect --json | jq -r '.label'` shows the updated label on Crush's own window.
 - [ ] `rex session inspect --json | jq -r '.label'` confirms the Rex session label did not change.
 
@@ -99,7 +100,7 @@ If the user asks for an exact custom tab label that intentionally omits the `Pro
 
 | Pitfall | Solution |
 |---------|----------|
-| `--task` fails with exit `2` | Reduce the task phrase to 1 or 2 words (`"Auth Fix"`, `"Test Suite"`, `"Release Prep"`). |
+| `--task` fails with exit `2` | Reduce the task phrase to 1 to 4 words (`"Auth Fix"`, `"Test Suite"`, `"Fix Auth Token Bug"`). |
 | Renamed the user's focused tab instead of Crush's tab | Always use `scripts/tab-name.sh`, which resolves `$REX_BLOCK` via `rex whoami --json`. |
 | Tab shows the user's GitHub username | `--candidates` marks personal accounts. Pick the README title, manifest, or folder instead. |
 | Mentioned every automatic rename in chat | Keep automatic renames silent so responses stay concise. Confirm in chat only when the user asked to rename the tab. |

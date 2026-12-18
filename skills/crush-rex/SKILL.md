@@ -1,10 +1,10 @@
 ---
 name: crush-rex
-description: Integrates Crush with the Rex terminal multiplexer when REX_BLOCK is set. Use to configure Crush startup context and hooks in crushrc, dynamically rename Rex tabs as "<Project>" or "<Project> · <1-2 word Task>" while protecting persistent Rex session names, peek/show/focus/hide native Crush sub-agents (agent_dispatch) in floating overlays or detachable splits, or inspect sibling panes in Crush's tab.
+description: Integrates Crush with the Rex terminal multiplexer when REX_BLOCK is set. Use to configure Crush startup context and hooks in crushrc, dynamically rename Rex tabs as "<Project>" or "<Project> · <1-4 word Task>" while protecting persistent Rex session names, peek/show/focus/hide native Crush sub-agents (agent_dispatch) in floating overlays or detachable splits, or inspect sibling panes in Crush's tab.
 license: Apache-2.0
 metadata:
   author: Ivan De Marino (http://github.com/detro)
-  version: 1.0.0
+  version: 1.0.1
 ---
 
 # Crush and Rex Integration (`crush-rex`)
@@ -17,7 +17,7 @@ Without custom integration, Rex names tabs after the foreground binary (`crush` 
 
 | Feature | Purpose | Trigger | Reference |
 |---------|---------|---------|-----------|
-| `tab-name` | Names Crush's Rex tab `<Project>` at idle and `<Project> · <1-2 word Task>` on active tasks and task pivots | `SessionStart` hook plus injected startup rules | [references/tab-name.md](references/tab-name.md) |
+| `tab-name` | Names Crush's Rex tab `<Project>` at idle and `<Project> · <1-4 word Task>` on active tasks and task pivots | `crushrc` load, `SessionStart` hook, and injected startup rules | [references/tab-name.md](references/tab-name.md) |
 | `subagent-peek` | Opens, focuses, minimizes, or closes a live read-only viewer for native Crush sub-agents (`agent_dispatch`) | User request ("peek at the sub-agent", "hide it") | [references/subagent-peek.md](references/subagent-peek.md) |
 | `pane-awareness` | Lists processes, directories, and statuses of sibling panes in Crush's tab, with bounded output capture | User reference to another pane ("the error on the right") | [references/pane-awareness.md](references/pane-awareness.md) |
 
@@ -45,7 +45,7 @@ crush-rex/
 ├── assets/
 │   └── startup-rules.md      # Always-on tab rules appended to Rex startup context
 ├── references/
-│   ├── tab-name.md           # Project candidate selection and 1-2 word task updates
+│   ├── tab-name.md           # Project candidate selection and 1-4 word task updates
 │   ├── subagent-peek.md      # SQLite WAL viewer + Rex float/split lifecycle
 │   └── pane-awareness.md     # Read-only sibling pane map and capture
 └── scripts/
@@ -89,7 +89,7 @@ Crush loads `SKILL.md` only when a user prompt matches the skill description. No
 
 ### Step 3: Execute feature workflows
 
-- **Dynamic tab naming (`tab-name`):** Follow [references/tab-name.md](references/tab-name.md). Set `<Project>` at idle and `<Project> · <Task>` (1 or 2 words max for `<Task>`) on active tasks and task pivots.
+- **Dynamic tab naming (`tab-name`):** Follow [references/tab-name.md](references/tab-name.md). Set `<Project>` at idle and `<Project> · <Task>` (1 to 4 words max for `<Task>`) on active tasks and task pivots.
 - **Native sub-agent viewer (`subagent-peek`):** Follow [references/subagent-peek.md](references/subagent-peek.md). Use `scripts/subagent-peek.sh list|peek|hide|close` to show, focus, collapse, or close a read-only viewer for `agent_dispatch` child sessions.
 - **Sibling pane inspection (`pane-awareness`):** Follow [references/pane-awareness.md](references/pane-awareness.md). Run `scripts/panes.sh` to map or capture sibling panes in Crush's tab.
 
@@ -105,7 +105,7 @@ Crush loads `SKILL.md` only when a user prompt matches the skill description. No
 - [ ] `bash -n scripts/crushrc.sh scripts/lib/rex-env.sh scripts/*.sh` exits `0`.
 - [ ] Outside Rex (`REX_BLOCK=""`), `scripts/tab-name.sh`, `scripts/panes.sh`, and hook modes exit `0` silently.
 - [ ] Before adding `source .../crushrc.sh` to `crushrc`, existing global context files remain explicitly registered via `option global-context-path`.
-- [ ] Tab labels use `<Project>` or `<Project> · <1-2 word Task>`, and `--task` rejects 3+ words with exit code `2`.
+- [ ] Tab labels use `<Project>` or `<Project> · <1-4 word Task>`, and `--task` rejects 5+ words with exit code `2`.
 - [ ] `subagent-peek.sh peek` and `hide` open and collapse native sub-agent viewers without interrupting `agent_dispatch`.
 
 ## Common Pitfalls
@@ -114,6 +114,6 @@ Crush loads `SKILL.md` only when a user prompt matches the skill description. No
 |---------|----------|
 | Adding `crushrc.sh` drops Crush's default `CRUSH.md` | Register existing global rules files explicitly with `option global-context-path` above the `source` line. |
 | Rex session name (`Open Source`) gets overwritten | Ensure `crushrc.sh` is sourced rather than running `rex __internal session-start` directly without `--feature-session-naming=false`. |
-| `tab-name.sh` rejects `--task` with exit `2` | Shorten `--task` to 1 or 2 words maximum (for example `"Auth Fix"` instead of `"Fix Auth Token Bug"`). |
+| `tab-name.sh` rejects `--task` with exit `2` | Shorten `--task` to 1 to 4 words maximum (for example `"Fix Auth Token Bug"` instead of `"Fix Broken Auth Token Refresh Bug"`). |
 | Hook edits in this repo do not take effect in Crush | `crushrc.sh` runs the installed copy under `~/.agents/skills/crush-rex/`. Reinstall when ready and restart Crush. |
 | Relying on `REX_SESSION` in shell scripts | Rex v1.0+ sets `REX_BLOCK` in shells, not `REX_SESSION`. Always resolve the session through `rex whoami --json` or `lib/rex-env.sh`. |
